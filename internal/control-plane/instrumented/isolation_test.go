@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"go.opentelemetry.io/otel"
+
 	"github.com/kniemiec/AiCodAgHar/internal/control-plane/domain"
 	"github.com/kniemiec/AiCodAgHar/internal/logging"
 	"github.com/kniemiec/AiCodAgHar/internal/telemetry"
@@ -78,6 +80,9 @@ func TestTelemetry_WedgedCollectorDoesNotSlowTasks(t *testing.T) {
 	t.Setenv(telemetry.EndpointEnv, endpoint)
 	t.Setenv("OTEL_METRIC_EXPORT_INTERVAL", "20") // ms: export during the run, not after it
 	t.Setenv("OTEL_BLRP_SCHEDULE_DELAY", "20")
+	t.Setenv("OTEL_BSP_SCHEDULE_DELAY", "20") // spans too (PR E)
+	prevTP := otel.GetTracerProvider()
+	t.Cleanup(func() { otel.SetTracerProvider(prevTP) })
 	tel := telemetry.Setup(context.Background(), "control-plane")
 	if len(tel.LogHandlers()) == 0 {
 		t.Fatal("telemetry did not enable with an endpoint set; the test proves nothing")
@@ -108,12 +113,14 @@ func TestTelemetry_WedgedCollectorDoesNotSlowTasks(t *testing.T) {
 	}
 }
 
-// TestTelemetry_NoSecretsInCentralSinks is LG-6/SEC-1/SEC-2 and success
+// TestTelemetry_NoSecretsInCentralSinks is LG-6/SEC-1/SEC-2/TR-6 and success
 // criterion 11: a task run with a known minted token, a known task
 // description and a known agent-output marker leaves none of the three in
 // any log record offered to the central (OTLP) sink, any task event payload,
-// or any metric attribute. Controls prove each channel was exercised and that
-// the values really entered the system.
+// any metric attribute, or any span (name, attribute, status, event, link).
+// Span attribute keys must also come from telemetry.SpanAttributeKeys.
+// Controls prove each channel was exercised and that the values really
+// entered the system.
 func TestTelemetry_NoSecretsInCentralSinks(t *testing.T) {
 	const (
 		description = "TOP-SECRET-TASK-DESCRIPTION-7731"
@@ -128,8 +135,10 @@ func TestTelemetry_NoSecretsInCentralSinks(t *testing.T) {
 	slog.SetDefault(slog.New(logging.NewHandler(&local, "control-plane", centralSink)))
 
 	reader := telemetrytest.New()
+	spans := telemetrytest.InstallSpans(t)
 	w := newWorld(reader.Provider)
 	w.run(t, domain.Task{ID: "task-secret", TargetRepo: "acme/widgets", Description: description})
+	spans.WaitFor(t, "task.segment", 1)
 
 	// Controls: the values entered the system and every channel carried data.
 	launches := w.launcher.Launches()
@@ -154,6 +163,36 @@ func TestTelemetry_NoSecretsInCentralSinks(t *testing.T) {
 	if len(rm.ScopeMetrics) == 0 {
 		t.Fatal("no metrics recorded; the test proves nothing")
 	}
+	for _, name := range []string{"step", "pdp.evaluate", "secrets.issue", "launcher.launch"} {
+		if len(spans.Named(name)) == 0 {
+			t.Fatalf("no %q span recorded; the test proves nothing", name)
+		}
+	}
+	allowedKeys := map[string]bool{"link.kind": true}
+	for _, k := range telemetry.SpanAttributeKeys {
+		allowedKeys[k] = true
+	}
+	var spanText []string // everything a span exports, one entry per field
+	for _, sp := range spans.Ended() {
+		spanText = append(spanText, sp.Name(), sp.Status().Description)
+		for _, kv := range sp.Attributes() {
+			if !allowedKeys[string(kv.Key)] {
+				t.Errorf("span %s has attribute %q outside telemetry.SpanAttributeKeys", sp.Name(), kv.Key)
+			}
+			spanText = append(spanText, kv.Value.Emit())
+		}
+		for _, ev := range sp.Events() {
+			spanText = append(spanText, ev.Name)
+			for _, kv := range ev.Attributes {
+				spanText = append(spanText, kv.Value.Emit())
+			}
+		}
+		for _, l := range sp.Links() {
+			for _, kv := range l.Attributes {
+				spanText = append(spanText, kv.Value.Emit())
+			}
+		}
+	}
 
 	forbidden := map[string]string{"minted token": token, "task description": description, "agent output": agentOutput}
 	for what, v := range forbidden {
@@ -166,6 +205,11 @@ func TestTelemetry_NoSecretsInCentralSinks(t *testing.T) {
 			b, _ := json.Marshal(e)
 			if strings.Contains(string(b), v) {
 				t.Errorf("%s event payload contains the %s", e.Type, what)
+			}
+		}
+		for _, field := range spanText {
+			if strings.Contains(field, v) {
+				t.Errorf("a span contains the %s: %q", what, field)
 			}
 		}
 		for _, sm := range rm.ScopeMetrics {

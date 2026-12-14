@@ -12,7 +12,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -185,6 +187,11 @@ var validInvocationID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
 func (s *launcherServer) Launch(ctx context.Context, req *launcherv1.LaunchRequest) (*launcherv1.LaunchResponse, error) {
 	ctx = logging.WithStep(logging.WithTask(ctx, req.TaskId), req.StepId, req.InvocationId)
+	// The RPC's server span (otelgrpc, a child of the calling step's span)
+	// carries the same identifiers as the log lines (TR-5).
+	rpcSpan := trace.SpanFromContext(ctx)
+	rpcSpan.SetAttributes(attribute.String(telemetry.AttrTaskID, req.TaskId), attribute.String(telemetry.AttrStepID, req.StepId),
+		attribute.String(telemetry.AttrInvocationID, req.InvocationId), attribute.String(telemetry.AttrStepType, req.StepType))
 	log := slog.With("step_type", req.StepType, "payload_ref", req.PayloadRef)
 	if !validInvocationID.MatchString(req.InvocationId) {
 		log.WarnContext(ctx, "launch rejected: invalid invocation_id", "allowed_pattern", validInvocationID.String())
@@ -237,10 +244,12 @@ func (s *launcherServer) Launch(ctx context.Context, req *launcherv1.LaunchReque
 	var bootErr error
 	var queueWait time.Duration
 	s.waiting.Add(1)
+	_, queueSpan := telemetry.StartSpan(ctx, spanQueueWait)
 	select {
 	case s.vmSlot <- struct{}{}:
 		s.waiting.Add(-1)
 		queueWait = time.Since(startedAt)
+		queueSpan.End()
 		if queueWait > time.Second {
 			log.InfoContext(ctx, "vm slot acquired", "waited", queueWait)
 		}
@@ -251,10 +260,16 @@ func (s *launcherServer) Launch(ctx context.Context, req *launcherv1.LaunchReque
 		s.waiting.Add(-1)
 		queueWait = time.Since(startedAt)
 		outcome, bootErr = bootOutcome{status: statusForCancellation(killCtx)}, context.Cause(killCtx)
+		telemetry.SpanFailed(queueSpan, outcomeLabel(classify(outcome)))
+		queueSpan.End()
 	}
 	finishedAt := time.Now()
 
 	launchOutcome := classify(outcome)
+	rpcSpan.SetAttributes(attribute.String(telemetry.AttrOutcome, outcomeLabel(launchOutcome)))
+	if bootErr != nil {
+		telemetry.SpanFailed(rpcSpan, outcomeLabel(launchOutcome))
+	}
 	resp := &launcherv1.LaunchResponse{
 		InvocationId:            req.InvocationId,
 		ExitCode:                outcome.exitCode,

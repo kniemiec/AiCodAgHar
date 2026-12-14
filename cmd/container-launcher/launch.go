@@ -101,9 +101,15 @@ func newFirecrackerLauncher(cfg config) *firecrackerLauncher {
 	return &firecrackerLauncher{cfg: cfg, egressCfg: egress.DefaultConfig(cfg.JailerUID)}
 }
 
-func (l *firecrackerLauncher) Launch(ctx context.Context, invocationID string, env map[string]string, task, command string, timeoutSeconds int32) (bootOutcome, error) {
+func (l *firecrackerLauncher) Launch(ctx context.Context, invocationID string, env map[string]string, task, command string, timeoutSeconds int32) (out bootOutcome, retErr error) {
 	log := slog.Default()
 	bootStart := time.Now()
+	// Stage spans (TR-3): jail_setup → image_stage → vm_boot → guest_run →
+	// result_extract; whichever is open when Launch returns is marked with
+	// the launch outcome on failure.
+	ctx, spans := withStageSpans(ctx)
+	spans.next(spanJailSetup)
+	defer func() { spans.end(outcomeLabel(classify(out)), retErr) }()
 	// stage logs one completed boot step at debug. Failures aren't logged
 	// here: they're returned and logged once by server.go's Launch.
 	stage := func(name string, attrs ...any) {
@@ -188,11 +194,13 @@ func (l *firecrackerLauncher) Launch(ctx context.Context, invocationID string, e
 	}
 	stage("api-socket-ready")
 
+	spans.next(spanImageStage)
 	if err := stageImages(jailCfg.JailRoot(), l.cfg.ImageRoot, l.cfg.JailerUID, l.cfg.JailerGID); err != nil {
 		killAndReap()
 		return bootOutcome{status: "error"}, fmt.Errorf("container-launcher: staging images: %w", err)
 	}
 	stage("images-staged", "image_root", l.cfg.ImageRoot)
+	spans.next(spanVMBoot)
 
 	fc := fcapi.NewClient(socketPath)
 	if err := fc.PutBootSource(ctx, fcapi.BootSourceConfig{
@@ -283,6 +291,7 @@ func (l *firecrackerLauncher) Launch(ctx context.Context, invocationID string, e
 		return bootOutcome{status: "error"}, fmt.Errorf("container-launcher: instance-start: %w", err)
 	}
 	// boot ends here and the guest run starts (design §7's timing split).
+	spans.next(spanGuestRun)
 	boot := time.Since(bootStart)
 	runStart := time.Now()
 	log.InfoContext(ctx, "microVM started", "boot_elapsed", boot, "jailer_log", jailerLogPath,
@@ -395,6 +404,7 @@ func (l *firecrackerLauncher) waitForAgentCompletion(ctx context.Context, log *s
 		outErr = context.Cause(ctx)
 	}
 
+	stageSpansFrom(ctx).next(spanResultExtract)
 	secrets := map[string]string{
 		"FORGEJO_TOKEN": env["FORGEJO_TOKEN"],
 		"LLM_API_KEY":   l.cfg.LLMAPIKey,
@@ -477,6 +487,7 @@ func (l *firecrackerLauncher) waitForCommandCompletion(ctx context.Context, log 
 		outErr = context.Cause(ctx)
 	}
 
+	stageSpansFrom(ctx).next(spanResultExtract)
 	secrets := map[string]string{"FORGEJO_TOKEN": env["FORGEJO_TOKEN"]}
 	redactedStdout, n := vsock.RedactCounted(stdout, secrets)
 	return bootOutcome{

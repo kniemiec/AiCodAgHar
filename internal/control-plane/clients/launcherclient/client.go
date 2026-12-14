@@ -9,11 +9,14 @@ import (
 	"os"
 	"time"
 
-	"github.com/kniemiec/AiCodAgHar/internal/logging"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
+
+	"github.com/kniemiec/AiCodAgHar/internal/logging"
 
 	launcherv1 "github.com/kniemiec/AiCodAgHar/api/gen/go/launcher/v1"
 )
@@ -40,11 +43,20 @@ func NewClient(addr string, tlsCfg TLSConfig) (*Client, error) {
 		return nil, fmt.Errorf("launcherclient: TLS setup: %w", err)
 	}
 
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(creds), grpc.WithUnaryInterceptor(logUnaryCall))
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(creds), grpc.WithUnaryInterceptor(logUnaryCall),
+		grpc.WithStatsHandler(NewTracingHandler()))
 	if err != nil {
 		return nil, fmt.Errorf("launcherclient: dial %s: %w", addr, err)
 	}
 	return &Client{conn: conn, rpc: launcherv1.NewContainerLauncherServiceClient(conn)}, nil
+}
+
+// NewTracingHandler is the client-side gRPC stats handler: a client span per
+// RPC and W3C Trace Context in the request metadata, so the launcher's
+// server span is a child of the calling step (design §10, TR-2). Exported
+// for tests that dial over bufconn.
+func NewTracingHandler() stats.Handler {
+	return otelgrpc.NewClientHandler()
 }
 
 // logUnaryCall logs every launcher RPC with its gRPC status code. A

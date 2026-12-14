@@ -116,6 +116,12 @@ services:
       TLS_CA_CERT: /certs/ca.crt
       TLS_SERVER_CERT: /certs/server.crt
       TLS_SERVER_KEY: /certs/server.key
+      # Platform-observability design §10: the Launch RPC's server span
+      # continues the control-plane's trace (traces only; the mock's stdlib
+      # log lines aren't shipped).
+      OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4317"
+      OTEL_RESOURCE_ATTRIBUTES: "deployment.environment=local"
+    hostname: launcher-host
     volumes:
       - ./certs:/certs:ro
     ports:

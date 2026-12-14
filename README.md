@@ -64,7 +64,7 @@ Full reference in [`docs/components/orchestrator.md` §4](docs/components/orches
 |---|---|---|
 | [`docs/components/`](docs/components/README.md) | How each component works **today** | Living — trust these when they disagree with older docs |
 | [`docs/local-development.md`](docs/local-development.md) | Bringing up and using the local stack | Living |
-| [`docs/runbooks/`](docs/runbooks/) | Operator procedures (observability: one task's logs/timeline, pipeline down) | Living |
+| [`docs/runbooks/`](docs/runbooks/) | Operator procedures (observability: one task's logs/timeline/traces, pipeline down) | Living |
 | [`docs/architecture/`](docs/architecture/) | ADRs — *why* things are the way they are (ADR-0 … ADR-12) | Frozen |
 | [`docs/intents/`](docs/intents/) | Requirements behind a body of work | Frozen |
 | [`docs/designs/`](docs/designs/) | Design docs per change (`completed/` = landed) | Frozen once landed |
@@ -105,7 +105,7 @@ Then:
 
 - Orchestrator API: `http://localhost:8080`
 - Forgejo: `http://localhost:3000` — login `forgejo-admin` / `changeme-local-only`
-- Grafana: `http://localhost:3030`, Prometheus `:9090`, Loki `:3100` (host loopback only). `make task-logs TASK=<task_id>` prints one task's log lines from Loki; see the [observability runbook](docs/runbooks/observability.md)
+- Grafana: `http://localhost:3030`, Prometheus `:9090`, Loki `:3100`, Tempo `:3200` (host loopback only). `make task-logs TASK=<task_id>` prints one task's log lines from Loki; see the [observability runbook](docs/runbooks/observability.md)
 
 Submit a task and poll it:
 

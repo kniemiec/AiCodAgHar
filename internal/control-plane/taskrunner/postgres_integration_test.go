@@ -19,6 +19,7 @@ import (
 	"github.com/kniemiec/AiCodAgHar/internal/control-plane/clients/policyclient"
 	"github.com/kniemiec/AiCodAgHar/internal/control-plane/domain"
 	"github.com/kniemiec/AiCodAgHar/internal/control-plane/taskrunner"
+	"github.com/kniemiec/AiCodAgHar/internal/telemetry/telemetrytest"
 )
 
 // ORCHESTRATOR_DB_DSN (orchestrator_app) drives the store tests.
@@ -428,5 +429,43 @@ func TestPG_FleetSnapshot(t *testing.T) {
 	}
 	if after.OldestApprovalWait < 0 {
 		t.Errorf("oldest approval wait = %v", after.OldestApprovalWait)
+	}
+}
+
+// Design §10: events take the trace/span IDs of ctx's active span, and
+// LatestTraceContext returns those of the newest event that has them,
+// skipping events written with no span and events in the excluded trace.
+func TestPG_EventTraceIDsAndLatestTraceContext(t *testing.T) {
+	s := newPGStore(t)
+	spans := telemetrytest.InstallSpans(t)
+	id := uniqueID(t, "trace")
+
+	if _, _, ok, err := s.LatestTraceContext(context.Background(), id, ""); err != nil || ok {
+		t.Fatalf("unknown task: ok=%v err=%v", ok, err)
+	}
+	ctx, span := spans.Provider.Tracer("test").Start(context.Background(), "request")
+	if err := s.CreateTask(ctx, domain.Task{ID: id, Type: "new-task"}); err != nil {
+		t.Fatal(err)
+	}
+	span.End()
+	// Written with no span: must not shadow the traced one.
+	if err := s.AppendEvents(context.Background(), domain.TaskEvent{TaskID: id, Type: domain.EventPolicyDecided}); err != nil {
+		t.Fatal(err)
+	}
+
+	sc := span.SpanContext()
+	traceID, spanID, ok, err := s.LatestTraceContext(context.Background(), id, "")
+	if err != nil || !ok || traceID != sc.TraceID().String() || spanID != sc.SpanID().String() {
+		t.Fatalf("LatestTraceContext = %q/%q ok=%v err=%v, want %s/%s", traceID, spanID, ok, err, sc.TraceID(), sc.SpanID())
+	}
+	if _, _, ok, err := s.LatestTraceContext(context.Background(), id, sc.TraceID().String()); err != nil || ok {
+		t.Fatalf("excluding the only traced event's trace: ok=%v err=%v", ok, err)
+	}
+	events, err := s.ListEvents(context.Background(), id, domain.EventFilter{})
+	if err != nil || len(events) != 2 {
+		t.Fatalf("ListEvents = %d, %v", len(events), err)
+	}
+	if events[0].TraceID != sc.TraceID().String() || events[0].Payload["request_trace_id"] != sc.TraceID().String() || events[1].TraceID != "" {
+		t.Fatalf("events = %+v", events)
 	}
 }

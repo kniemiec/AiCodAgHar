@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/kniemiec/AiCodAgHar/internal/clients/gitclient"
 	"github.com/kniemiec/AiCodAgHar/internal/config"
 	"github.com/kniemiec/AiCodAgHar/internal/control-plane/domain"
@@ -195,8 +197,9 @@ func (s *server) processForgejoWebhook(w http.ResponseWriter, r *http.Request) s
 	}
 	// Resume in a new goroutine (design §4.4 step 5) so the webhook
 	// response returns fast — the task's execution must outlive this
-	// request the same way Start's does.
-	resumeCtx := logging.WithTask(context.Background(), taskID)
+	// request the same way Start's does. Its trace links back to this
+	// request's (LG-8) instead of continuing it.
+	resumeCtx := telemetry.WithRequestLink(logging.WithTask(context.Background(), taskID), trace.SpanContextFromContext(ctx))
 	go func() {
 		result, err := s.runner.Resume(resumeCtx, taskID)
 		if err != nil {

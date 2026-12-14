@@ -95,6 +95,13 @@ func (s Store) ListEvents(ctx context.Context, taskID string, f domain.EventFilt
 	return evs, err
 }
 
+func (s Store) LatestTraceContext(ctx context.Context, taskID, excludeTrace string) (string, string, bool, error) {
+	start := time.Now()
+	traceID, spanID, ok, err := s.Next.LatestTraceContext(ctx, taskID, excludeTrace)
+	s.rec(ctx, "LatestTraceContext", start, err)
+	return traceID, spanID, ok, err
+}
+
 func (s Store) ListTasksByStatus(ctx context.Context, status string) ([]domain.TaskAge, error) {
 	start := time.Now()
 	ages, err := s.Next.ListTasksByStatus(ctx, status)

@@ -162,7 +162,7 @@ Notes: the guest reaches Ollama through the launcher's forward proxy (tinyproxy)
 - **`make seed` fails with a password/auth error for a bot account.** If a bot account already exists with a different password than `cmd/seed` expects, it deletes and recreates it — expected and safe for these throwaway local accounts.
 - **A webhook to `control-plane` never arrives; Forgejo logs `webhook can only call allowed HTTP servers (check your webhook.ALLOWED_HOST_LIST setting)`.** Forgejo's own SSRF guard blocks webhook delivery to private/loopback addresses by default — but `control-plane` is only ever reachable at a private compose-network address from Forgejo's side, so the default silently breaks every approval webhook in this exact topology. `deploy/docker-compose.yml` sets `FORGEJO__webhook__ALLOWED_HOST_LIST: "private,loopback"` on the `forgejo` service for this reason; if you're seeing this, that service definition changed or the container hasn't picked it up (`docker compose up -d forgejo` to recreate it).
 - **`make compose-up` fails with `include` unknown / not allowed.** The stack pulls `deploy/docker-compose.observability.yml` in with a top-level `include:`, which needs Docker Compose ≥ 2.20 (`docker compose version`).
-- **`make task-logs` prints nothing for a task that ran.** Logs reach Loki asynchronously (a second or two after the line); records older than 14 days are past retention; and `launcher-mock` exports nothing, so only control-plane lines appear. More in [`runbooks/observability.md` §3](runbooks/observability.md#3-when-the-pipeline-itself-is-down).
+- **`make task-logs` prints nothing for a task that ran.** Logs reach Loki asynchronously (a second or two after the line); records older than 14 days are past retention; and `launcher-mock` exports no logs (only traces), so only control-plane lines appear. More in [`runbooks/observability.md` §3](runbooks/observability.md#3-when-the-pipeline-itself-is-down).
 
 ## 7. Observability stack
 
@@ -173,18 +173,20 @@ Notes: the guest reaches Ollama through the launcher's forward proxy (tinyproxy)
 | `otel-collector` | `otel/opentelemetry-collector-contrib:0.162.0` | `127.0.0.1:4317` (OTLP/gRPC), `:4318` (OTLP/HTTP) | Receives OTLP from the binaries; logs → Loki (`/otlp`), metrics → Prometheus (remote write, `service_name`/`host_name`/`deployment_environment` labels on every series), traces → Tempo | — |
 | `prometheus` | `prom/prometheus:v3.15.1` | `127.0.0.1:9090` | Metrics; also scrapes the pipeline's own components (`up{job=…}`) | 30 d (`--storage.tsdb.retention.time`) |
 | `loki` | `grafana/loki:3.7.9` | `127.0.0.1:3100` | Logs. Stream labels: `service_name`, `host_name`, `deployment_environment` only; `task_id`, `round`, `step_id`, `invocation_id`, `trace_id` are structured metadata | 14 d (`limits_config.retention_period`, compactor) |
-| `tempo` | `grafana/tempo:2.10.10` | `127.0.0.1:3200` | Traces (nothing emits spans until tracing lands, PR E) | 7 d (`compactor.compaction.block_retention`) |
+| `tempo` | `grafana/tempo:2.10.10` | `127.0.0.1:3200` | Traces: the control-plane's task/round/phase/step/dependency spans and `launcher-mock`'s server span for each `Launch` | 7 d (`compactor.compaction.block_retention`) |
 | `grafana` | `grafana/grafana:13.2.4` | `127.0.0.1:3030` | Prometheus, Loki and Tempo datasources provisioned; dashboards arrive in PR F. Anonymous viewer access; admin `admin` / `GRAFANA_ADMIN_PASSWORD` (default `changeme-local-only`) | — |
 | `alertmanager` | `prom/alertmanager:v0.34.1` | `127.0.0.1:9093` | Null receiver; alert rules arrive in PR F | — |
 
 The audit trail's and `task_events`' retention are unchanged (ADR-5; the `task_events` retention job is PR G).
 
-The compose `control-plane` sets `OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4317`, `OTEL_RESOURCE_ATTRIBUTES=deployment.environment=local`, `OTEL_METRIC_EXPORT_INTERVAL=15000` (15 s, quicker than the SDK's 60 s) and `hostname: control-plane-host` (the `host_name` label). It has no `depends_on` on the Collector: telemetry is lossy, a missing Collector never blocks a task. A process on the host (e.g. the real launcher) exports to `http://127.0.0.1:4317`.
+The compose `control-plane` sets `OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4317`, `OTEL_RESOURCE_ATTRIBUTES=deployment.environment=local`, `OTEL_METRIC_EXPORT_INTERVAL=15000` (15 s, quicker than the SDK's 60 s) and `hostname: control-plane-host` (the `host_name` label). It has no `depends_on` on the Collector: telemetry is lossy, a missing Collector never blocks a task. `launcher-mock` sets the same endpoint and `hostname: launcher-host`, and exports traces only (service `launcher-mock`). A process on the host (e.g. the real launcher) exports to `http://127.0.0.1:4317`.
 
 ```sh
 make task-logs TASK=<task_id>      # every Loki line for one task, time order (deploy/observability/task-logs.sh)
 curl -sG localhost:9090/api/v1/query --data-urlencode 'query=harness_tasks' | jq .   # a metric
-# Grafana: http://localhost:3030 → Explore
+curl -s localhost:8080/tasks/<task_id>/events | jq -r '.events[].trace_id' | sort -u   # the task's trace IDs (one per segment)
+curl -s localhost:3200/api/traces/<trace_id> | jq '[.batches[].scopeSpans[].spans[].name]'   # one trace's spans
+# Grafana: http://localhost:3030 → Explore (Tempo: paste a trace ID; Loki: a trace_id field links to Tempo)
 ```
 
-Finding a task's logs, timeline and (later) trace, and what to do when the pipeline is down: [`docs/runbooks/observability.md`](runbooks/observability.md).
+Finding a task's logs, timeline and traces, and what to do when the pipeline is down: [`docs/runbooks/observability.md`](runbooks/observability.md).

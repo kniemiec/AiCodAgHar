@@ -5,12 +5,15 @@ import (
 	"sync"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	launcherv1 "github.com/kniemiec/AiCodAgHar/api/gen/go/launcher/v1"
+	"github.com/kniemiec/AiCodAgHar/internal/telemetry"
 )
 
 type invocationRecord struct {
@@ -34,6 +37,8 @@ func newLauncherServer() *launcherServer {
 }
 
 func (s *launcherServer) Launch(ctx context.Context, req *launcherv1.LaunchRequest) (*launcherv1.LaunchResponse, error) {
+	trace.SpanFromContext(ctx).SetAttributes(attribute.String(telemetry.AttrTaskID, req.TaskId),
+		attribute.String(telemetry.AttrStepID, req.StepId), attribute.String(telemetry.AttrInvocationID, req.InvocationId))
 	fx, ok := fixtures[req.PayloadRef]
 	if !ok {
 		return nil, status.Errorf(codes.InvalidArgument, "launcher-mock: unknown payload_ref %q", req.PayloadRef)

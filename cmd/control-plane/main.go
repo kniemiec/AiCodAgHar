@@ -21,6 +21,8 @@ import (
 	"syscall"
 	"time"
 
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+
 	"github.com/kniemiec/AiCodAgHar/internal/buildinfo"
 	"github.com/kniemiec/AiCodAgHar/internal/clients/gitclient"
 	"github.com/kniemiec/AiCodAgHar/internal/control-plane/approval"
@@ -188,8 +190,8 @@ func main() {
 		adminAddr = "127.0.0.1:8090"
 	}
 	servers := []*http.Server{
-		{Addr: addr, Handler: logRequests(mux)},
-		{Addr: adminAddr, Handler: logRequests(newAdminMux(srv))},
+		{Addr: addr, Handler: traceRequests(logRequests(mux), "control-plane")},
+		{Addr: adminAddr, Handler: traceRequests(logRequests(newAdminMux(srv)), "control-plane-admin")},
 	}
 	errCh := make(chan error, len(servers))
 	for _, hs := range servers {
@@ -226,6 +228,17 @@ const (
 	probeInterval   = 10 * time.Second
 	shutdownTimeout = 5 * time.Second
 )
+
+// traceRequests gives every request a server span (LG-8): its trace ID is
+// the request ID on the "http request" log line and on the logs of the
+// work it triggers, and a task started or resumed from it links back to it
+// (design §5, §10). A caller's W3C traceparent is honoured. Health probes
+// get no span; they'd drown everything else.
+func traceRequests(next http.Handler, operation string) http.Handler {
+	return otelhttp.NewHandler(next, operation,
+		otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string { return "HTTP " + r.Method }),
+		otelhttp.WithFilter(func(r *http.Request) bool { return r.URL.Path != "/healthz" && r.URL.Path != "/readyz" }))
+}
 
 // logRequests logs each request with its response status and duration.
 // GET /tasks/{id} and the health endpoints log at debug, since polling them

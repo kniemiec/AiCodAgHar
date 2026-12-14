@@ -9,6 +9,7 @@ import (
 
 	"github.com/kniemiec/AiCodAgHar/internal/control-plane/clients/policyclient"
 	"github.com/kniemiec/AiCodAgHar/internal/control-plane/domain"
+	"github.com/kniemiec/AiCodAgHar/internal/telemetry"
 )
 
 // stepRunLocation points at one row within FakeTaskStore.stepRuns, for
@@ -48,8 +49,10 @@ type FakeTaskStore struct {
 }
 
 // appendEvents stamps and stores events; callers hold f.mu. It validates
-// first so that a failing append leaves nothing behind.
-func (f *FakeTaskStore) appendEvents(events []domain.TaskEvent) error {
+// first so that a failing append leaves nothing behind. Like the Postgres
+// store, it takes trace/span IDs from ctx's active span.
+func (f *FakeTaskStore) appendEvents(ctx context.Context, events []domain.TaskEvent) error {
+	events = telemetry.StampEvents(ctx, events)
 	if f.FailEventAppend != nil {
 		for _, e := range events {
 			if err := f.FailEventAppend(e); err != nil {
@@ -118,7 +121,7 @@ func (f *FakeTaskStore) CreateTask(ctx context.Context, task domain.Task) error 
 	if _, ok := f.tasks[task.ID]; ok {
 		return fmt.Errorf("fakes: task %s already exists", task.ID)
 	}
-	if err := f.appendEvents([]domain.TaskEvent{domain.TaskAcceptedEvent(task)}); err != nil {
+	if err := f.appendEvents(ctx, []domain.TaskEvent{telemetry.AcceptedEvent(ctx, task)}); err != nil {
 		return err
 	}
 	f.tasks[task.ID] = domain.TaskRecord{
@@ -145,7 +148,7 @@ func (f *FakeTaskStore) UpdateTaskState(ctx context.Context, state domain.TaskSt
 	if !ok {
 		return fmt.Errorf("fakes: update task state: no such task %s", state.TaskID)
 	}
-	if err := f.appendEvents(events); err != nil {
+	if err := f.appendEvents(ctx, events); err != nil {
 		return err
 	}
 	// Mirror PostgresTaskStore: updated columns are the ones UpdateTaskState
@@ -170,7 +173,7 @@ func (f *FakeTaskStore) FailTask(ctx context.Context, fr domain.FailureRecord, e
 	if !ok {
 		return fmt.Errorf("fakes: fail task: no such task %s", fr.TaskID)
 	}
-	if err := f.appendEvents(events); err != nil {
+	if err := f.appendEvents(ctx, events); err != nil {
 		return err
 	}
 	rec.State.Status = domain.TaskStatusFailed
@@ -198,7 +201,7 @@ func (f *FakeTaskStore) RetryTask(ctx context.Context, taskID string, maxRetries
 		ev.Payload = map[string]any{}
 	}
 	ev.Payload["previous_class"] = rec.State.ErrorClass
-	if err := f.appendEvents([]domain.TaskEvent{ev}); err != nil {
+	if err := f.appendEvents(ctx, []domain.TaskEvent{ev}); err != nil {
 		return domain.TaskState{}, err
 	}
 	rec.State.Status = domain.TaskStatusRunning
@@ -215,7 +218,7 @@ func (f *FakeTaskStore) AppendEvents(ctx context.Context, events ...domain.TaskE
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.init()
-	return f.appendEvents(events)
+	return f.appendEvents(ctx, events)
 }
 
 func (f *FakeTaskStore) ListEvents(ctx context.Context, taskID string, flt domain.EventFilter) ([]domain.TaskEvent, error) {
@@ -335,7 +338,7 @@ func (f *FakeTaskStore) EnsureRound(ctx context.Context, taskID string, round in
 	if f.rounds[taskID][round] {
 		return false, nil
 	}
-	if err := f.appendEvents([]domain.TaskEvent{domain.RoundStartedEvent(taskID, round)}); err != nil {
+	if err := f.appendEvents(ctx, []domain.TaskEvent{domain.RoundStartedEvent(taskID, round)}); err != nil {
 		return false, err
 	}
 	f.rounds[taskID][round] = true
@@ -360,7 +363,7 @@ func (f *FakeTaskStore) RecordStepLaunched(ctx context.Context, taskID string, r
 		Round: round, StepID: step.StepID, StepType: step.Type, InvocationID: invocationID,
 		Blocking: step.Blocking, Status: domain.StepRunStatusLaunched,
 	}
-	if err := f.appendEvents([]domain.TaskEvent{
+	if err := f.appendEvents(ctx, []domain.TaskEvent{
 		domain.StepLaunchedEvent(taskID, round, step.StepID, invocationID, step.Type, step.Phase, step.Blocking),
 	}); err != nil {
 		return err
@@ -382,7 +385,7 @@ func (f *FakeTaskStore) CompleteStepRun(ctx context.Context, taskID string, invo
 	}
 	rows := f.stepRuns[loc.taskID][loc.round]
 	existing := rows[loc.idx]
-	if err := f.appendEvents([]domain.TaskEvent{
+	if err := f.appendEvents(ctx, []domain.TaskEvent{
 		domain.StepResolvedEvent(taskID, loc.round, existing.StepID, existing.StepType, invocationID, run, execErr, time.Since(f.launched[invocationID])),
 	}); err != nil {
 		return err
@@ -451,4 +454,17 @@ func (f *FakeTaskStore) ListRunningTaskIDs(ctx context.Context) ([]string, error
 		}
 	}
 	return ids, nil
+}
+
+// LatestTraceContext returns the trace/span IDs of taskID's most recent event
+// that has one outside trace excludeTrace (design §10's segment span link).
+func (f *FakeTaskStore) LatestTraceContext(ctx context.Context, taskID, excludeTrace string) (traceID, spanID string, ok bool, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := len(f.events) - 1; i >= 0; i-- {
+		if e := f.events[i]; e.TaskID == taskID && e.TraceID != "" && e.TraceID != excludeTrace {
+			return e.TraceID, e.SpanID, true, nil
+		}
+	}
+	return "", "", false, nil
 }

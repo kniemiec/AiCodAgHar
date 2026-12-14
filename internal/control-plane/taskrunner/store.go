@@ -69,6 +69,14 @@ type TaskStore interface {
 	// ListEvents returns a task's events in id order, narrowed by f.
 	ListEvents(ctx context.Context, taskID string, f domain.EventFilter) ([]domain.TaskEvent, error)
 
+	// LatestTraceContext returns the trace/span IDs on taskID's most recent
+	// event that has them and is not in trace excludeTrace (empty excludes
+	// nothing); ok is false when none qualifies. Design §10: a new segment
+	// span links to the previous segment's last span. The request that
+	// triggers the segment (the approval webhook, the admin retry) writes
+	// events in its own trace, so the caller excludes that trace.
+	LatestTraceContext(ctx context.Context, taskID, excludeTrace string) (traceID, spanID string, ok bool, err error)
+
 	// ListTasksByStatus backs the admin listing: each task of that status
 	// with the time it entered it (latest approval.requested for
 	// waiting_approval, latest task.failed for failed, else updated_at).

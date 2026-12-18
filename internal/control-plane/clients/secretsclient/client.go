@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 )
 
 // Client is SecretsClient's production implementation: an HTTP client over
@@ -23,8 +25,9 @@ type Client struct {
 // secrets-mock, or the real OpenBao-fronting service later).
 func NewClient(baseURL string) *Client {
 	return &Client{
-		baseURL:    strings.TrimRight(baseURL, "/"),
-		httpClient: http.DefaultClient,
+		baseURL: strings.TrimRight(baseURL, "/"),
+		// otelhttp propagates W3C Trace Context to the service (TR-2).
+		httpClient: &http.Client{Transport: otelhttp.NewTransport(http.DefaultTransport)},
 	}
 }
 

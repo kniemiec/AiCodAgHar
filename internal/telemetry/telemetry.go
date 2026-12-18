@@ -1,14 +1,14 @@
 // Package telemetry bootstraps OpenTelemetry for both binaries
-// (platform-observability design §6, §9): an OTLP metric exporter and the
-// OTLP log bridge, a closed metric catalogue whose labels can't exceed a
-// fixed key set (CC-2), and the EventSink that derives task metrics from
-// committed task_events.
+// (platform-observability design §6, §9, §10): OTLP metric, log and trace
+// exporters with the W3C Trace Context propagator, a closed metric catalogue
+// whose labels can't exceed a fixed key set (CC-2), span helpers, and the
+// EventSink that derives task metrics from committed task_events.
 //
 // Nothing is exported unless OTEL_EXPORTER_OTLP_ENDPOINT is set: plain
 // `go test` and bare `go run` stay quiet. All exporter options come from the
 // standard OTEL_* variables. Exports are asynchronous and bounded (periodic
-// metric reader, batch log processor), so a dead Collector drops telemetry
-// instead of slowing a task (CC-4).
+// metric reader, batch log and span processors), so a dead Collector drops
+// telemetry instead of slowing a task (CC-4).
 package telemetry
 
 import (
@@ -24,11 +24,14 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
+	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/metric/noop"
+	"go.opentelemetry.io/otel/propagation"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 
 	"github.com/kniemiec/AiCodAgHar/internal/buildinfo"
 	"github.com/kniemiec/AiCodAgHar/internal/logging"
@@ -88,15 +91,33 @@ func setup(ctx context.Context, component string) (*Telemetry, error) {
 	}
 	lp := sdklog.NewLoggerProvider(sdklog.WithResource(res), sdklog.WithProcessor(sdklog.NewBatchProcessor(logExp)))
 
+	traceExp, err := otlptracegrpc.New(ctx)
+	if err != nil {
+		_ = lp.Shutdown(ctx)
+		_ = mp.Shutdown(ctx)
+		return nil, err
+	}
+	// The SDK reads OTEL_TRACES_SAMPLER / OTEL_TRACES_SAMPLER_ARG itself
+	// (TR-7); unset means parentbased_always_on.
+	tp := sdktrace.NewTracerProvider(sdktrace.WithResource(res), sdktrace.WithBatcher(traceExp))
+
 	common := NewCommon(mp, component)
 	otel.SetMeterProvider(mp)
+	otel.SetTracerProvider(tp)
+	otel.SetTextMapPropagator(Propagator())
 	otel.SetErrorHandler(newErrorHandler(component, common.dropped))
 
 	return &Telemetry{
 		MeterProvider: mp,
 		logHandler:    otelslog.NewHandler(component, otelslog.WithLoggerProvider(lp)),
-		shutdown:      []func(context.Context) error{lp.Shutdown, mp.Shutdown},
+		shutdown:      []func(context.Context) error{tp.Shutdown, lp.Shutdown, mp.Shutdown},
 	}, nil
+}
+
+// Propagator is the W3C Trace Context (+ baggage) propagator both binaries
+// install globally (TR-2); otelgrpc and otelhttp use the global one.
+func Propagator() propagation.TextMapPropagator {
+	return propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{})
 }
 
 // newResource identifies the process (CC-8): service.name = component,

@@ -11,6 +11,7 @@ import (
 
 	"github.com/kniemiec/AiCodAgHar/internal/control-plane/clients/policyclient"
 	"github.com/kniemiec/AiCodAgHar/internal/control-plane/domain"
+	"github.com/kniemiec/AiCodAgHar/internal/telemetry"
 )
 
 // PostgresTaskStore is TaskStore's production implementation, writing to
@@ -75,9 +76,10 @@ func (s *PostgresTaskStore) withTx(ctx context.Context, fn func(tx *txn) error) 
 	return nil
 }
 
-// insertEvents appends events to orchestrator.task_events within tx.
+// insertEvents appends events to orchestrator.task_events within tx. Events
+// without trace IDs get those of ctx's active span (design §10).
 func insertEvents(ctx context.Context, tx *txn, events []domain.TaskEvent) error {
-	for _, e := range events {
+	for _, e := range telemetry.StampEvents(ctx, events) {
 		payload := e.Payload
 		if payload == nil {
 			payload = map[string]any{}
@@ -111,7 +113,7 @@ func (s *PostgresTaskStore) CreateTask(ctx context.Context, task domain.Task) er
 		); err != nil {
 			return err
 		}
-		return insertEvents(ctx, tx, []domain.TaskEvent{domain.TaskAcceptedEvent(task)})
+		return insertEvents(ctx, tx, []domain.TaskEvent{telemetry.AcceptedEvent(ctx, task)})
 	})
 	if err != nil {
 		return fmt.Errorf("taskrunner: insert task %s: %w", task.ID, err)
@@ -258,6 +260,24 @@ func (s *PostgresTaskStore) AppendEvents(ctx context.Context, events ...domain.T
 		return fmt.Errorf("taskrunner: append events: %w", err)
 	}
 	return nil
+}
+
+// LatestTraceContext returns the trace/span IDs of taskID's most recent event
+// that carries them, outside trace excludeTrace: the last span of the task's
+// previous segment, which a new segment links to (design §10, TR-4).
+func (s *PostgresTaskStore) LatestTraceContext(ctx context.Context, taskID, excludeTrace string) (traceID, spanID string, ok bool, err error) {
+	var t, sp sql.NullString
+	err = s.db.QueryRowContext(ctx, `
+		SELECT trace_id, span_id FROM orchestrator.task_events
+		WHERE task_id = $1 AND trace_id IS NOT NULL AND trace_id <> $2
+		ORDER BY id DESC LIMIT 1`, taskID, excludeTrace).Scan(&t, &sp)
+	if err == sql.ErrNoRows {
+		return "", "", false, nil
+	}
+	if err != nil {
+		return "", "", false, fmt.Errorf("taskrunner: latest trace context for %s: %w", taskID, err)
+	}
+	return t.String, sp.String, true, nil
 }
 
 func (s *PostgresTaskStore) ListEvents(ctx context.Context, taskID string, f domain.EventFilter) ([]domain.TaskEvent, error) {

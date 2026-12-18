@@ -20,6 +20,9 @@ import (
 	"sync"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/kniemiec/AiCodAgHar/internal/clients/gitclient"
 	"github.com/kniemiec/AiCodAgHar/internal/control-plane/approval"
 	"github.com/kniemiec/AiCodAgHar/internal/control-plane/audit"
@@ -28,6 +31,7 @@ import (
 	"github.com/kniemiec/AiCodAgHar/internal/control-plane/executor"
 	"github.com/kniemiec/AiCodAgHar/internal/control-plane/failure"
 	"github.com/kniemiec/AiCodAgHar/internal/logging"
+	"github.com/kniemiec/AiCodAgHar/internal/telemetry"
 )
 
 // MaxRounds is ADR-7's hardcoded round cap. internal/control-plane/taskrunner is
@@ -344,14 +348,24 @@ func emit(ctx context.Context, deps Dependencies, events ...domain.TaskEvent) er
 	return nil
 }
 
-// runPhase wraps fanOut with phase.started / phase.finished events.
-func runPhase(ctx context.Context, deps Dependencies, task domain.Task, round int, phase string, steps []policyclient.ResolvedStep, grantedScopes []string, priorFindings []byte, alreadyCompleted map[string]domain.StepRun) ([]domain.StepRun, error) {
+// runPhase wraps fanOut in a "phase" span (design §10) and phase.started /
+// phase.finished events.
+func runPhase(ctx context.Context, deps Dependencies, task domain.Task, round int, phase string, steps []policyclient.ResolvedStep, grantedScopes []string, priorFindings []byte, alreadyCompleted map[string]domain.StepRun) (runs []domain.StepRun, err error) {
+	ctx, span := telemetry.StartSpan(ctx, "phase", trace.WithAttributes(
+		attribute.String(telemetry.AttrTaskID, task.ID), attribute.Int(telemetry.AttrRound, round), attribute.String(telemetry.AttrPhase, phase)))
+	defer func() {
+		if err != nil {
+			class, _, _ := failure.Classify(err)
+			telemetry.SpanFailed(span, string(class))
+		}
+		span.End()
+	}()
 	if err := emit(ctx, deps, domain.TaskEvent{TaskID: task.ID, Round: round, Type: domain.EventPhaseStarted,
 		Payload: map[string]any{"phase": phase, "steps": len(steps)}}); err != nil {
 		return nil, fmt.Errorf("round %d: %w", round, err)
 	}
 	started := time.Now()
-	runs, err := fanOut(ctx, deps, task, round, steps, grantedScopes, priorFindings, alreadyCompleted)
+	runs, err = fanOut(ctx, deps, task, round, steps, grantedScopes, priorFindings, alreadyCompleted)
 	if err != nil {
 		return nil, fmt.Errorf("round %d: fan out (%s phase): %w", round, phase, err)
 	}
@@ -518,15 +532,28 @@ func fanOut(ctx context.Context, deps Dependencies, task domain.Task, round int,
 		wg.Add(1)
 		go func(i int, step policyclient.ResolvedStep) {
 			defer wg.Done()
+			invocationID := executor.InvocationID(executor.StepContext{Task: task, Round: round, Step: step})
+			// The step span is the attachment point for agent observability
+			// (TR-8): launcher, PDP, secrets and git spans nest under it.
+			ctx, span := telemetry.StartSpan(logging.WithStep(ctx, step.StepID, invocationID), "step", trace.WithAttributes(
+				attribute.String(telemetry.AttrTaskID, task.ID), attribute.Int(telemetry.AttrRound, round),
+				attribute.String(telemetry.AttrStepID, step.StepID), attribute.String(telemetry.AttrStepType, step.Type),
+				attribute.String(telemetry.AttrInvocationID, invocationID), attribute.Bool(telemetry.AttrBlocking, step.Blocking)))
+			defer func() {
+				if errs[i] != nil {
+					class, _, _ := failure.Classify(errs[i])
+					telemetry.SpanFailed(span, string(class))
+				}
+				span.End()
+			}()
+
 			exec, ok := deps.Executors.Lookup(step.Type)
 			if !ok {
-				slog.ErrorContext(ctx, "no executor registered for step type", "step_id", step.StepID, "step_type", step.Type)
+				slog.ErrorContext(ctx, "no executor registered for step type", "step_type", step.Type)
 				errs[i] = fmt.Errorf("no executor registered for step type %q", step.Type)
 				return
 			}
 
-			invocationID := executor.InvocationID(executor.StepContext{Task: task, Round: round, Step: step})
-			ctx := logging.WithStep(ctx, step.StepID, invocationID)
 			if deps.Recorder != nil {
 				if err := deps.Recorder.RecordLaunched(ctx, task.ID, round, step, invocationID); err != nil {
 					errs[i] = fmt.Errorf("record launched step_run for %s: %w", step.StepID, err)
@@ -542,6 +569,12 @@ func fanOut(ctx context.Context, deps Dependencies, task domain.Task, round int,
 				Task: task, Round: round, Step: step, GrantedScopes: grantedScopes, PriorFindings: priorFindings,
 			})
 			close(stopHeartbeat)
+			if run.Launch.EffectiveTimeout > 0 {
+				span.SetAttributes(attribute.Int64(telemetry.AttrEffectiveTimeoutS, int64(run.Launch.EffectiveTimeout/time.Second)))
+			}
+			if run.Launch.Outcome != "" {
+				span.SetAttributes(attribute.String(telemetry.AttrOutcome, run.Launch.Outcome))
+			}
 			if err != nil {
 				slog.ErrorContext(ctx, "step failed", "duration", time.Since(started), "error", err)
 			} else {

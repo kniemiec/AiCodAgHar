@@ -302,6 +302,106 @@ func TestSmoke_MainFlow(t *testing.T) {
 	// and come back, in time order, from the single-step runbook action
 	// (platform-observability design §11, LG-3/LG-5).
 	assertTaskLogsInLoki(t, resp.TaskID)
+
+	// (7) the task's trace reached Tempo with the span tree of design §10,
+	// including the launcher-side span across the gRPC hop (criterion 9's
+	// trace half, TR-1/TR-2).
+	assertTaskTraceInTempo(t, e.controlPlaneURL, resp.TaskID)
+}
+
+// assertTaskTraceInTempo takes the trace ID from the task's round.started
+// event (the events → trace link D3 uses) and polls Tempo for that trace
+// until it holds the segment/round/step spans, the launcher client span and
+// a server span from launcher-mock.
+func assertTaskTraceInTempo(t *testing.T, controlPlaneURL, taskID string) {
+	t.Helper()
+	tempoURL := os.Getenv("TEMPO_URL")
+	if tempoURL == "" {
+		tempoURL = "http://localhost:3200"
+	}
+
+	resp, err := http.Get(controlPlaneURL + "/tasks/" + taskID + "/events?type=" + domain.EventRoundStarted)
+	if err != nil {
+		t.Fatalf("GET events: %v", err)
+	}
+	var events struct {
+		Events []struct {
+			TraceID string `json:"trace_id"`
+		} `json:"events"`
+	}
+	decodeErr := json.NewDecoder(resp.Body).Decode(&events)
+	resp.Body.Close()
+	if decodeErr != nil || len(events.Events) == 0 || events.Events[0].TraceID == "" {
+		t.Fatalf("round.started event has no trace_id (events %+v, err %v): the control-plane is not tracing", events.Events, decodeErr)
+	}
+	traceID := events.Events[0].TraceID
+
+	want := []string{"task.segment", "round", "phase", "step", "pdp.evaluate", "launcher.launch"}
+	var names map[string]bool
+	var services map[string]bool
+	deadline := time.Now().Add(45 * time.Second)
+	for {
+		names, services = tempoTrace(t, tempoURL, traceID)
+		missing := false
+		for _, n := range want {
+			missing = missing || !names[n]
+		}
+		if !missing && services["launcher-mock"] && services["control-plane"] {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Tempo trace %s incomplete after 45s: spans %v, services %v (want spans %v from control-plane and a launcher-mock span)", traceID, names, services, want)
+		}
+		time.Sleep(2 * time.Second)
+	}
+}
+
+// tempoTrace fetches one trace from Tempo's HTTP API (OTLP JSON) and returns
+// its span names and service names; both are empty while it isn't there yet.
+func tempoTrace(t *testing.T, tempoURL, traceID string) (names, services map[string]bool) {
+	t.Helper()
+	names, services = map[string]bool{}, map[string]bool{}
+	resp, err := http.Get(tempoURL + "/api/traces/" + traceID)
+	if err != nil {
+		t.Fatalf("Tempo at %s unreachable (the observability services are part of `make compose-up`): %v", tempoURL, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return names, services
+	}
+	var body struct {
+		Batches []struct {
+			Resource struct {
+				Attributes []struct {
+					Key   string `json:"key"`
+					Value struct {
+						StringValue string `json:"stringValue"`
+					} `json:"value"`
+				} `json:"attributes"`
+			} `json:"resource"`
+			ScopeSpans []struct {
+				Spans []struct {
+					Name string `json:"name"`
+				} `json:"spans"`
+			} `json:"scopeSpans"`
+		} `json:"batches"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode Tempo trace %s (HTTP %d): %v", traceID, resp.StatusCode, err)
+	}
+	for _, b := range body.Batches {
+		for _, a := range b.Resource.Attributes {
+			if a.Key == "service.name" {
+				services[a.Value.StringValue] = true
+			}
+		}
+		for _, ss := range b.ScopeSpans {
+			for _, s := range ss.Spans {
+				names[s.Name] = true
+			}
+		}
+	}
+	return names, services
 }
 
 // assertTaskLogsInLoki runs deploy/observability/task-logs.sh (what `make

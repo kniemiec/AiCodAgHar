@@ -9,19 +9,29 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"log"
 	"net"
 	"os"
 
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 
 	launcherv1 "github.com/kniemiec/AiCodAgHar/api/gen/go/launcher/v1"
+	"github.com/kniemiec/AiCodAgHar/internal/telemetry"
 )
 
 func main() {
+	// Traces only (design §10): with OTEL_EXPORTER_OTLP_ENDPOINT set, each
+	// RPC gets a server span that continues the control-plane's trace, so a
+	// local task's trace shows the launcher side too. The mock still logs
+	// through stdlib log, so nothing reaches the log bridge.
+	tel := telemetry.Setup(context.Background(), "launcher-mock")
+	defer func() { _ = tel.Shutdown(context.Background()) }()
+
 	addr := os.Getenv("ADDR")
 	if addr == "" {
 		addr = ":9443"
@@ -40,7 +50,7 @@ func main() {
 		log.Fatalf("launcher-mock: listen: %v", err)
 	}
 
-	grpcServer := grpc.NewServer(grpc.Creds(creds))
+	grpcServer := grpc.NewServer(grpc.Creds(creds), grpc.StatsHandler(otelgrpc.NewServerHandler()))
 	launcherv1.RegisterContainerLauncherServiceServer(grpcServer, newLauncherServer())
 
 	log.Printf("launcher-mock listening on %s (mTLS)", addr)

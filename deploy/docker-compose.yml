@@ -116,6 +116,12 @@ services:
       TLS_CA_CERT: /certs/ca.crt
       TLS_SERVER_CERT: /certs/server.crt
       TLS_SERVER_KEY: /certs/server.key
+      # Platform-observability design §10: the Launch RPC's server span
+      # continues the control-plane's trace (traces only; the mock's stdlib
+      # log lines aren't shipped).
+      OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector:4317"
+      OTEL_RESOURCE_ATTRIBUTES: "deployment.environment=local"
+    hostname: launcher-host
     volumes:
       - ./certs:/certs:ro
     ports:
@@ -144,10 +150,11 @@ services:
       # inside the container, publish on host loopback only (see ports below).
       ADMIN_ADDR: "0.0.0.0:8090"
       FORGEJO_URL: "http://forgejo:3000"
-      # URL launched steps clone from. Empty = same as FORGEJO_URL (fine for
-      # launcher-mock); a real Firecracker launcher needs the guest-reachable
-      # address, e.g. http://172.16.0.1:3000.
-      LAUNCH_FORGEJO_URL: ${LAUNCH_FORGEJO_URL:-}
+      # URL launched steps clone from. Empty = same as FORGEJO_URL, which is
+      # what launcher-mock needs (it runs in-network). Deliberately not read
+      # from deploy/.env: the real-launcher overlay sets the guest-reachable
+      # address, so a leftover value can't break the mock stack.
+      LAUNCH_FORGEJO_URL: ""
       # Same first-boot caveat as pdp-mock: empty until `make bootstrap-admin`
       # has run; crash-loops with a clear log message until then.
       FORGEJO_TOKEN: ${FORGEJO_ADMIN_TOKEN}

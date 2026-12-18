@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -77,7 +78,10 @@ func main() {
 		log.Fatalf("container-launcher: listen: %v", err)
 	}
 
-	grpcServer := grpc.NewServer(grpc.Creds(creds), grpc.UnaryInterceptor(logUnaryRPC))
+	// otelgrpc's server handler continues the caller's trace from the W3C
+	// Trace Context metadata (TR-2); it runs before the interceptor, so the
+	// rpc log line carries trace_id.
+	grpcServer := grpc.NewServer(grpc.Creds(creds), grpc.UnaryInterceptor(logUnaryRPC), grpc.StatsHandler(otelgrpc.NewServerHandler()))
 	launcherv1.RegisterContainerLauncherServiceServer(grpcServer, newLauncherServer(cfg, tel.MeterProvider))
 
 	slog.Info("container-launcher listening (mTLS)", "addr", cfg.Addr, "telemetry_endpoint", os.Getenv(telemetry.EndpointEnv))

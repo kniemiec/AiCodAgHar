@@ -9,6 +9,10 @@
 # stop the mock first. Should launcher-mock be (re)created with this overlay
 # applied, it comes up without a host port and can't take :9443.
 #
+# Launched steps clone from the tap-gateway address the Firecracker guest can
+# reach (http://172.16.0.1:3000). Override with LAUNCH_FORGEJO_URL in
+# deploy/.env; only this overlay reads it.
+#
 # The name "launcher-mock" is kept so it matches the server cert's SAN; it
 # resolves to the host, where the real launcher listens on :9443.
 services:
@@ -19,3 +23,5 @@ services:
       launcher-mock: !reset null
     extra_hosts:
       - "launcher-mock:host-gateway"
+    environment:
+      LAUNCH_FORGEJO_URL: ${LAUNCH_FORGEJO_URL:-http://172.16.0.1:3000}

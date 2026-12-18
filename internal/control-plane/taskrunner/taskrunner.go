@@ -8,12 +8,16 @@ import (
 	"log/slog"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/kniemiec/AiCodAgHar/internal/control-plane/audit"
 	"github.com/kniemiec/AiCodAgHar/internal/control-plane/clients/launcherclient"
 	"github.com/kniemiec/AiCodAgHar/internal/control-plane/coreloop"
 	"github.com/kniemiec/AiCodAgHar/internal/control-plane/domain"
 	"github.com/kniemiec/AiCodAgHar/internal/control-plane/failure"
 	"github.com/kniemiec/AiCodAgHar/internal/logging"
+	"github.com/kniemiec/AiCodAgHar/internal/telemetry"
 )
 
 // Dependencies are what a Runner needs: coreloop's own dependencies, the
@@ -124,8 +128,12 @@ func (r *Runner) Start(ctx context.Context, task domain.Task) (taskID string, do
 	// Deliberately context.Background(), not ctx: a task's execution must
 	// outlive the HTTP request that started it (the whole point of this
 	// design) — its lifetime is governed by taskrunner's own loop, not the
-	// caller's request context.
-	go r.runLoop(context.Background(), task, 1, nil, nil, "", ch)
+	// caller's request context. The segment span links to the request's.
+	segCtx, seg := r.beginSegment(context.Background(), task.ID, segmentStart, trace.SpanContextFromContext(ctx))
+	go func() {
+		defer seg.End()
+		r.runLoop(segCtx, task, 1, nil, nil, "", ch)
+	}()
 	return task.ID, ch, nil
 }
 
@@ -140,6 +148,8 @@ func (r *Runner) Start(ctx context.Context, task domain.Task) (taskID string, do
 // background goroutine of its own.
 func (r *Runner) Resume(ctx context.Context, taskID string) (Result, error) {
 	ctx = logging.WithTask(ctx, taskID)
+	ctx, seg := r.beginSegment(ctx, taskID, segmentResume, telemetry.RequestLink(ctx))
+	defer seg.End()
 	rec, ok, err := r.deps.Store.GetTask(ctx, taskID)
 	if err != nil {
 		return Result{}, fmt.Errorf("taskrunner: resume %s: load task: %w", taskID, err)
@@ -171,100 +181,126 @@ func (r *Runner) runLoop(ctx context.Context, task domain.Task, startRound int, 
 	defer close(done)
 	ctx = logging.WithTask(ctx, task.ID)
 
-	var allRuns []domain.StepRun
+	st := &loopState{task: task, priorFindings: priorFindings, alreadyCompleted: alreadyCompleted, resumeReason: resumeReason}
 	for round := startRound; round <= coreloop.MaxRounds; round++ {
-		ctx = logging.WithRound(ctx, round)
-		slog.InfoContext(ctx, "round started", "pr_number", task.PRNumber, "reconciled_steps", len(alreadyCompleted))
-		created, err := r.deps.Store.EnsureRound(ctx, task.ID, round)
-		if err != nil {
-			r.fail(ctx, task, round, fmt.Errorf("taskrunner: ensure round %d: %w", round, err), done)
-			return
-		}
-		if !created && resumeReason != "" {
-			if err := r.deps.Store.AppendEvents(ctx, domain.TaskEvent{TaskID: task.ID, Round: round, Type: domain.EventRoundResumed,
-				Payload: map[string]any{"reason": resumeReason}}); err != nil {
-				r.fail(ctx, task, round, fmt.Errorf("taskrunner: record round %d resumed: %w", round, err), done)
-				return
-			}
-		}
-		resumeReason = "" // only the first round of a loop is a resumption
-
-		res, err := coreloop.RunRound(ctx, r.deps.Coreloop, task, round, priorFindings, alreadyCompleted)
-		alreadyCompleted = nil // only ever applies to the round it was built for
-		if err != nil {
-			r.fail(ctx, task, round, fmt.Errorf("taskrunner: round %d: %w", round, err), done)
-			return
-		}
-		allRuns = append(allRuns, res.StepRuns...)
-		slog.InfoContext(ctx, "round finished",
-			"outcome", res.Outcome, "reason", res.Reason, "pr_number", res.PRNumber, "step_runs", len(res.StepRuns))
-		// Task Intent Propagation design §5: RunRound may have just opened
-		// the review PR (task.PRNumber was 0 going in) — carry the result
-		// forward into task so a subsequent round in this same loop doesn't
-		// see PRNumber==0 again and try to reopen it. RunRound itself only
-		// ever sees a copy of task, so this is the one place that mutation
-		// needs to be threaded back in.
-		task.PRNumber = res.PRNumber
-
-		switch res.Outcome {
-		case coreloop.OutcomeContinue:
-			priorFindings = res.PriorFindings
-			state := domain.TaskState{
-				TaskID: task.ID, Status: domain.TaskStatusRunning, CurrentRound: round,
-				PriorFindings: priorFindings, UpdatedAt: time.Now(),
-			}
-			if err := r.deps.Store.UpdateTaskState(ctx, state, roundFinishedEvent(task.ID, round, res)); err != nil {
-				r.fail(ctx, task, round, fmt.Errorf("taskrunner: persist round %d state: %w", round, err), done)
-				return
-			}
-			continue
-
-		case coreloop.OutcomeWaitingApproval:
-			// This round hasn't completed — CurrentRound stays at round-1
-			// (design §4.2's "last completed round" invariant, which Resume
-			// and ReconcileTask both rely on via +1 to find their way back
-			// here) and priorFindings is left untouched, since it's still
-			// this round's own input, not a new round's.
-			issueNum := res.ApprovalIssueNumber
-			state := domain.TaskState{
-				TaskID: task.ID, Status: domain.TaskStatusWaitingApproval, CurrentRound: round - 1,
-				ApprovalIssueNumber: &issueNum, PriorFindings: priorFindings, UpdatedAt: time.Now(),
-			}
-			requested := domain.TaskEvent{TaskID: task.ID, Round: round, Type: domain.EventApprovalRequested, Payload: map[string]any{"issue_number": issueNum}}
-			if err := r.deps.Store.UpdateTaskState(ctx, state, requested); err != nil {
-				r.fail(ctx, task, round, fmt.Errorf("taskrunner: persist waiting_approval state for round %d: %w", round, err), done)
-				return
-			}
-			done <- Result{TaskID: task.ID, Outcome: res.Outcome, RoundsRun: round, StepRuns: allRuns}
-			return
-
-		case coreloop.OutcomeStopSuccess, coreloop.OutcomeStopEscalate:
-			result := Result{TaskID: task.ID, Outcome: res.Outcome, RoundsRun: round, Reason: res.Reason, ReasonKind: res.ReasonKind, StepRuns: allRuns}
-			if err := r.finish(ctx, task, round, result, nil, roundFinishedEvent(task.ID, round, res)); err != nil {
-				r.fail(ctx, task, round, err, done)
-				return
-			}
-			done <- result
-			return
-
-		default:
-			r.fail(ctx, task, round, fmt.Errorf("taskrunner: round %d: unexpected round outcome %q", round, res.Outcome), done)
+		if stop := r.runOneRound(ctx, st, round, done); stop {
 			return
 		}
 	}
 
+	ctx = logging.WithRound(ctx, coreloop.MaxRounds)
 	slog.WarnContext(ctx, "round cap reached with blocking findings outstanding; escalating", "max_rounds", coreloop.MaxRounds)
 	// Round cap exceeded with blocking findings still outstanding — not a
 	// RunRound call, so it must persist/audit its own terminal outcome.
 	result := Result{
 		TaskID: task.ID, Outcome: coreloop.OutcomeStopEscalate, RoundsRun: coreloop.MaxRounds,
-		Reason: "round cap reached with blocking findings outstanding", ReasonKind: domain.ReasonRoundCap, StepRuns: allRuns,
+		Reason: "round cap reached with blocking findings outstanding", ReasonKind: domain.ReasonRoundCap, StepRuns: st.allRuns,
 	}
-	if err := r.finish(ctx, task, coreloop.MaxRounds, result, nil); err != nil {
-		r.fail(ctx, task, coreloop.MaxRounds, err, done)
+	if err := r.finish(ctx, st.task, coreloop.MaxRounds, result, nil); err != nil {
+		r.fail(ctx, st.task, coreloop.MaxRounds, err, done)
 		return
 	}
 	done <- result
+}
+
+// loopState is what runLoop carries from one round to the next.
+type loopState struct {
+	task             domain.Task
+	priorFindings    []byte
+	alreadyCompleted map[string]domain.StepRun
+	resumeReason     string
+	allRuns          []domain.StepRun
+}
+
+// runOneRound runs one round of runLoop inside a "round" span (design §10)
+// and reports whether the loop stops (terminal, waiting_approval or failed)
+// instead of going on to the next round. Every stop path has sent its
+// Result to done.
+func (r *Runner) runOneRound(ctx context.Context, st *loopState, round int, done chan<- Result) (stop bool) {
+	task := st.task
+	ctx, span := telemetry.StartSpan(logging.WithRound(ctx, round), "round",
+		trace.WithAttributes(attribute.String(telemetry.AttrTaskID, task.ID), attribute.Int(telemetry.AttrRound, round)))
+	defer span.End()
+
+	slog.InfoContext(ctx, "round started", "pr_number", task.PRNumber, "reconciled_steps", len(st.alreadyCompleted))
+	created, err := r.deps.Store.EnsureRound(ctx, task.ID, round)
+	if err != nil {
+		r.fail(ctx, task, round, fmt.Errorf("taskrunner: ensure round %d: %w", round, err), done)
+		return true
+	}
+	if !created && st.resumeReason != "" {
+		if err := r.deps.Store.AppendEvents(ctx, domain.TaskEvent{TaskID: task.ID, Round: round, Type: domain.EventRoundResumed,
+			Payload: map[string]any{"reason": st.resumeReason}}); err != nil {
+			r.fail(ctx, task, round, fmt.Errorf("taskrunner: record round %d resumed: %w", round, err), done)
+			return true
+		}
+	}
+	st.resumeReason = "" // only the first round of a loop is a resumption
+
+	res, err := coreloop.RunRound(ctx, r.deps.Coreloop, task, round, st.priorFindings, st.alreadyCompleted)
+	st.alreadyCompleted = nil // only ever applies to the round it was built for
+	if err != nil {
+		r.fail(ctx, task, round, fmt.Errorf("taskrunner: round %d: %w", round, err), done)
+		return true
+	}
+	span.SetAttributes(attribute.String(telemetry.AttrOutcome, string(res.Outcome)))
+	st.allRuns = append(st.allRuns, res.StepRuns...)
+	slog.InfoContext(ctx, "round finished",
+		"outcome", res.Outcome, "reason", res.Reason, "pr_number", res.PRNumber, "step_runs", len(res.StepRuns))
+	// Task Intent Propagation design §5: RunRound may have just opened
+	// the review PR (task.PRNumber was 0 going in) — carry the result
+	// forward into the loop's task so a subsequent round doesn't see
+	// PRNumber==0 again and try to reopen it. RunRound itself only ever
+	// sees a copy of task, so this is the one place that mutation needs to
+	// be threaded back in.
+	task.PRNumber = res.PRNumber
+	st.task.PRNumber = res.PRNumber
+
+	switch res.Outcome {
+	case coreloop.OutcomeContinue:
+		st.priorFindings = res.PriorFindings
+		state := domain.TaskState{
+			TaskID: task.ID, Status: domain.TaskStatusRunning, CurrentRound: round,
+			PriorFindings: st.priorFindings, UpdatedAt: time.Now(),
+		}
+		if err := r.deps.Store.UpdateTaskState(ctx, state, roundFinishedEvent(task.ID, round, res)); err != nil {
+			r.fail(ctx, task, round, fmt.Errorf("taskrunner: persist round %d state: %w", round, err), done)
+			return true
+		}
+		return false
+
+	case coreloop.OutcomeWaitingApproval:
+		// This round hasn't completed — CurrentRound stays at round-1
+		// (design §4.2's "last completed round" invariant, which Resume
+		// and ReconcileTask both rely on via +1 to find their way back
+		// here) and priorFindings is left untouched, since it's still
+		// this round's own input, not a new round's.
+		issueNum := res.ApprovalIssueNumber
+		state := domain.TaskState{
+			TaskID: task.ID, Status: domain.TaskStatusWaitingApproval, CurrentRound: round - 1,
+			ApprovalIssueNumber: &issueNum, PriorFindings: st.priorFindings, UpdatedAt: time.Now(),
+		}
+		requested := domain.TaskEvent{TaskID: task.ID, Round: round, Type: domain.EventApprovalRequested, Payload: map[string]any{"issue_number": issueNum}}
+		if err := r.deps.Store.UpdateTaskState(ctx, state, requested); err != nil {
+			r.fail(ctx, task, round, fmt.Errorf("taskrunner: persist waiting_approval state for round %d: %w", round, err), done)
+			return true
+		}
+		done <- Result{TaskID: task.ID, Outcome: res.Outcome, RoundsRun: round, StepRuns: st.allRuns}
+		return true
+
+	case coreloop.OutcomeStopSuccess, coreloop.OutcomeStopEscalate:
+		result := Result{TaskID: task.ID, Outcome: res.Outcome, RoundsRun: round, Reason: res.Reason, ReasonKind: res.ReasonKind, StepRuns: st.allRuns}
+		if err := r.finish(ctx, task, round, result, nil, roundFinishedEvent(task.ID, round, res)); err != nil {
+			r.fail(ctx, task, round, err, done)
+			return true
+		}
+		done <- result
+		return true
+
+	default:
+		r.fail(ctx, task, round, fmt.Errorf("taskrunner: round %d: unexpected round outcome %q", round, res.Outcome), done)
+		return true
+	}
 }
 
 // fail ends runLoop on an error: the task moves to status=failed with the
@@ -276,6 +312,7 @@ func (r *Runner) runLoop(ctx context.Context, task domain.Task, startRound int, 
 func (r *Runner) fail(ctx context.Context, task domain.Task, round int, err error, done chan<- Result) {
 	class, retryable, dep := failure.Classify(err)
 	ctx = logging.WithRound(ctx, round)
+	markFailed(ctx, string(class))
 	slog.ErrorContext(ctx, "task failed",
 		"error_class", class, "retryable", retryable, "dependency", dep, "error", err)
 
@@ -595,6 +632,8 @@ func (r *Runner) ReconcileTask(ctx context.Context, taskID string) (Result, erro
 		r.deps.Observer.Reconciled(ctx, "noop")
 		return Result{TaskID: taskID}, nil
 	}
+	ctx, seg := r.beginSegment(ctx, taskID, segmentReconcile, telemetry.RequestLink(ctx))
+	defer seg.End()
 
 	// CurrentRound records the last *completed* round (0 if none has
 	// completed yet), so resuming — like Resume — means the round after
@@ -745,9 +784,12 @@ func (r *Runner) StartRetry(ctx context.Context, taskID, operator, remoteAddr st
 	slog.InfoContext(ctx, "task retried by operator", "operator", operator, "remote_addr", remoteAddr, "retry_count", state.RetryCount)
 
 	done := make(chan Result, 1)
+	request := trace.SpanContextFromContext(ctx)
 	go func() {
 		// Deliberately not ctx: the continuation outlives the admin request.
-		bg := context.Background()
+		// Its segment span links to the request's instead.
+		bg, seg := r.beginSegment(logging.WithTask(context.Background(), taskID), taskID, segmentRetry, request)
+		defer seg.End()
 		round := state.CurrentRound + 1
 		alreadyCompleted, err := r.loadAlreadyCompleted(bg, rec.Task, round)
 		if err != nil {

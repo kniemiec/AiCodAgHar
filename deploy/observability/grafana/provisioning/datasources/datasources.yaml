@@ -1,6 +1,7 @@
 # Grafana datasources (platform-observability design §11). The Postgres
-# datasource for the single-task dashboard (D3) needs the read-only
-# grafana_reader role and arrives with the dashboards in PR F.
+# datasource serves the single-task dashboard (D3) through the read-only
+# grafana_reader role from migration 007; it never uses the application or
+# audit-writer credentials (SEC-5).
 apiVersion: 1
 
 datasources:
@@ -39,3 +40,19 @@ datasources:
         filterByTraceID: true
         spanStartTimeShift: "-5m"
         spanEndTimeShift: "5m"
+
+  # Task timeline (orchestrator.task_events) and task row for D3. The role can
+  # read task_events and a column subset of tasks, nothing else (007).
+  - name: Postgres
+    uid: postgres
+    type: grafana-postgresql-datasource
+    access: proxy
+    url: postgres:5432
+    user: grafana_reader
+    jsonData:
+      database: orchestrator
+      sslmode: disable
+      postgresVersion: 1600
+      maxOpenConns: 5
+    secureJsonData:
+      password: $GRAFANA_READER_DB_PASSWORD

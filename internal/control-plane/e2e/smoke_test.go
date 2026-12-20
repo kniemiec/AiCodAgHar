@@ -307,6 +307,121 @@ func TestSmoke_MainFlow(t *testing.T) {
 	// including the launcher-side span across the gRPC hop (criterion 9's
 	// trace half, TR-1/TR-2).
 	assertTaskTraceInTempo(t, e.controlPlaneURL, resp.TaskID)
+
+	// (8) Grafana serves D1–D6, and D3's own timeline query, run through
+	// Grafana as an anonymous viewer, returns the task's events (criterion
+	// 9's dashboard half; grafana_reader from migration 007).
+	assertTaskInGrafana(t, e.controlPlaneURL, resp.TaskID)
+}
+
+// assertTaskInGrafana checks the provisioned dashboards are loaded and runs
+// D3's "Timeline (task_events)" panel query, taken from the dashboard Grafana
+// serves, for taskID through /api/ds/query. It compares the row count with
+// GET /tasks/{id}/events, so an empty or wrong result fails.
+func assertTaskInGrafana(t *testing.T, controlPlaneURL, taskID string) {
+	t.Helper()
+	grafanaURL := os.Getenv("GRAFANA_URL")
+	if grafanaURL == "" {
+		grafanaURL = "http://localhost:3030"
+	}
+
+	resp, err := http.Get(grafanaURL + "/api/search?tag=harness")
+	if err != nil {
+		t.Fatalf("Grafana at %s unreachable (the observability services are part of `make compose-up`): %v", grafanaURL, err)
+	}
+	var found []struct {
+		UID string `json:"uid"`
+	}
+	decodeErr := json.NewDecoder(resp.Body).Decode(&found)
+	resp.Body.Close()
+	if decodeErr != nil {
+		t.Fatalf("decode Grafana search: %v", decodeErr)
+	}
+	uids := map[string]bool{}
+	for _, d := range found {
+		uids[d.UID] = true
+	}
+	for _, uid := range []string{"harness-fleet", "harness-loop-quality", "harness-task", "harness-launcher", "harness-dependencies", "harness-governance"} {
+		if !uids[uid] {
+			t.Errorf("Grafana has no dashboard %s (found %v)", uid, uids)
+		}
+	}
+
+	resp, err = http.Get(grafanaURL + "/api/dashboards/uid/harness-task")
+	if err != nil {
+		t.Fatalf("GET D3: %v", err)
+	}
+	var d3 struct {
+		Dashboard struct {
+			Panels []struct {
+				Title   string            `json:"title"`
+				Targets []json.RawMessage `json:"targets"`
+			} `json:"panels"`
+		} `json:"dashboard"`
+	}
+	decodeErr = json.NewDecoder(resp.Body).Decode(&d3)
+	resp.Body.Close()
+	if decodeErr != nil {
+		t.Fatalf("decode D3: %v", decodeErr)
+	}
+	var target map[string]any
+	for _, p := range d3.Dashboard.Panels {
+		if p.Title == "Timeline (task_events)" && len(p.Targets) == 1 {
+			if err := json.Unmarshal(p.Targets[0], &target); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if target == nil {
+		t.Fatal("D3 has no single-query \"Timeline (task_events)\" panel")
+	}
+	// The value Grafana's ${task_id:sqlstring} would produce for this ID.
+	target["rawSql"] = strings.ReplaceAll(target["rawSql"].(string), "${task_id:sqlstring}", "'"+taskID+"'")
+
+	body, _ := json.Marshal(map[string]any{"from": "now-1h", "to": "now", "queries": []any{target}})
+	resp, err = http.Post(grafanaURL+"/api/ds/query", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("Grafana /api/ds/query: %v", err)
+	}
+	var qr struct {
+		Results map[string]struct {
+			Error  string `json:"error"`
+			Frames []struct {
+				Data struct {
+					Values [][]any `json:"values"`
+				} `json:"data"`
+			} `json:"frames"`
+		} `json:"results"`
+	}
+	decodeErr = json.NewDecoder(resp.Body).Decode(&qr)
+	resp.Body.Close()
+	if decodeErr != nil {
+		t.Fatalf("decode Grafana query result (HTTP %d): %v", resp.StatusCode, decodeErr)
+	}
+	res := qr.Results[target["refId"].(string)]
+	if res.Error != "" {
+		t.Fatalf("D3 timeline query failed in Grafana (is migration 007 applied and grafana_reader's password in step with GRAFANA_READER_DB_PASSWORD?): %s", res.Error)
+	}
+	rows := 0
+	if len(res.Frames) == 1 && len(res.Frames[0].Data.Values) > 0 {
+		rows = len(res.Frames[0].Data.Values[0])
+	}
+
+	resp, err = http.Get(controlPlaneURL + "/tasks/" + taskID + "/events?limit=1000")
+	if err != nil {
+		t.Fatalf("GET events: %v", err)
+	}
+	var events struct {
+		Events []json.RawMessage `json:"events"`
+	}
+	decodeErr = json.NewDecoder(resp.Body).Decode(&events)
+	resp.Body.Close()
+	if decodeErr != nil || len(events.Events) == 0 {
+		t.Fatalf("GET /tasks/%s/events returned no events (err %v); the Grafana comparison would prove nothing", taskID, decodeErr)
+	}
+	if rows != len(events.Events) {
+		t.Fatalf("D3 timeline shows %d rows for %s, the events API %d", rows, taskID, len(events.Events))
+	}
 }
 
 // assertTaskTraceInTempo takes the trace ID from the task's round.started

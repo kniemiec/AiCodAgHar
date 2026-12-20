@@ -1,5 +1,6 @@
 # Loads dashboard JSON from deploy/observability/grafana/dashboards/
-# (mounted at /etc/grafana/dashboards). Dashboards D1–D6 arrive in PR F.
+# (mounted at /etc/grafana/dashboards): D1–D6 (platform-observability design
+# §11, CC-9). Edit the JSON in the repo; UI edits are refused.
 apiVersion: 1
 
 providers:

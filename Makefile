@@ -1,4 +1,4 @@
-.PHONY: build test test-spike test-integration test-e2e test-launcher-kvm compose-up compose-down compose-logs bootstrap-admin migrate seed gen-certs install-buf proto-lint proto-gen tidy task-logs
+.PHONY: build test test-spike test-integration test-e2e test-launcher-kvm compose-up compose-down compose-logs bootstrap-admin migrate seed gen-certs install-buf proto-lint proto-gen tidy task-logs lint-observability
 
 BUF := buf
 
@@ -37,6 +37,19 @@ compose-logs:
 task-logs:
 	@test -n "$(TASK)" || { echo "usage: make task-logs TASK=<task_id>"; exit 2; }
 	@./deploy/observability/task-logs.sh "$(TASK)"
+
+# Prometheus config + alert rules check and the rules' unit tests
+# (deploy/observability/prometheus/tests), with promtool from the same pinned
+# Prometheus image the stack runs. Needs Docker, not the running stack.
+PROMETHEUS_IMAGE := prom/prometheus:v3.15.1
+lint-observability:
+	docker run --rm --entrypoint promtool \
+		-v $(CURDIR)/deploy/observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro \
+		-v $(CURDIR)/deploy/observability/prometheus/rules:/etc/prometheus/rules:ro \
+		$(PROMETHEUS_IMAGE) check config --syntax-only /etc/prometheus/prometheus.yml
+	docker run --rm --entrypoint promtool \
+		-v $(CURDIR)/deploy/observability/prometheus:/p:ro -w /p/tests \
+		$(PROMETHEUS_IMAGE) test rules $$(cd deploy/observability/prometheus/tests && ls *_test.yml)
 
 bootstrap-admin:
 	./deploy/bootstrap-admin.sh

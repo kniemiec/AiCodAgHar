@@ -37,6 +37,8 @@ make migrate               # applies deploy/migrations/*.sql
 make seed                  # provisions bot accounts + the global-baseline and sample-repo config repos
 ```
 
+**Upgrading an existing stack across migration `007`** (read-only `grafana_reader` role for the D3 dashboard): `make migrate`, then `docker compose -f deploy/docker-compose.yml up -d grafana` so Grafana picks up the Postgres datasource and its password (`GRAFANA_READER_DB_PASSWORD`, default `grafana_reader`; change it in `deploy/.env` before both steps if you want another). No control-plane restart is needed.
+
 **Upgrading an existing stack across migration `006`** (failed status, `task_events`): stop the control-plane first — `docker compose -f deploy/docker-compose.yml stop control-plane` — then `make migrate`, rebuild (`docker compose -f deploy/docker-compose.yml build control-plane`) and `up -d`. `006` converts tasks the old code left `running` with an `error:` reason into retryable `failed` tasks, and a live `runLoop` could otherwise be flipped mid-flight. Afterwards, `GET /tasks/{id}/events` shows a task's timeline and, for a retryable failure, `curl -X POST localhost:8090/admin/tasks/<id>/retry -d '{"operator":"you"}'` resumes it.
 
 **Health and logs.** `curl localhost:8080/healthz` and `/readyz` (readiness needs both Postgres pools and the PDP/secrets mocks reachable; a `503` body names the failing checks, the control-plane log says why). The compose control-plane logs JSON (`LOG_FORMAT=json`), so `task_id`/`round`/`step_id`/`invocation_id`/`host`/`version` are fields, and it ships metrics and non-sensitive logs to the Collector ([§7](#7-observability-stack)); `make task-logs TASK=<task_id>` prints one task's lines. The control-plane stops cleanly on `docker compose stop` (SIGTERM, 5 s drain).
@@ -112,7 +114,8 @@ docker compose -f deploy/docker-compose.yml exec -T postgres \
 |---|---|---|---|
 | Integration | `compose-up` + `bootstrap-admin` + `migrate` | `make test-integration` | Each production client against its real/stand-in counterpart — incl. mTLS enforcement, the Postgres-role privilege test, and the tamper-detection test |
 | Spike | `compose-up` + `bootstrap-admin` | `make test-spike` | `code.gitea.io/sdk/gitea` actually covers `GitHostClient`'s surface |
-| E2E smoke | Full stack + `make seed` | `make test-e2e` | The real system, driven through its real HTTP API — see `internal/control-plane/e2e/smoke_test.go`. `TestSmoke_MainFlow` also checks that the task's control-plane lines come back from Loki via `task-logs.sh`, in time order, and that `task_id` is not a stream label (needs `curl` + `jq`; `LOKI_URL` overrides `http://localhost:3100`) |
+| E2E smoke | Full stack + `make seed` | `make test-e2e` | The real system, driven through its real HTTP API — see `internal/control-plane/e2e/smoke_test.go`. `TestSmoke_MainFlow` also checks that the task's control-plane lines come back from Loki via `task-logs.sh`, in time order, and that `task_id` is not a stream label (needs `curl` + `jq`; `LOKI_URL` overrides `http://localhost:3100`), that its trace is in Tempo, and that Grafana serves D1–D6 and D3's timeline query returns the task's events (`GRAFANA_URL` overrides `http://localhost:3030`) |
+| Alert rules | Docker (not the stack) | `make lint-observability` | `promtool` checks `prometheus.yml` and runs the alert rules' unit tests (`deploy/observability/prometheus/tests/`): each alert fires on synthetic series, stays quiet on a near miss, and policy outcomes never page |
 
 ### Using a local LLM (Ollama on Windows) for agent steps
 
@@ -174,8 +177,8 @@ Notes: the guest reaches Ollama through the launcher's forward proxy (tinyproxy)
 | `prometheus` | `prom/prometheus:v3.15.1` | `127.0.0.1:9090` | Metrics; also scrapes the pipeline's own components (`up{job=…}`) | 30 d (`--storage.tsdb.retention.time`) |
 | `loki` | `grafana/loki:3.7.9` | `127.0.0.1:3100` | Logs. Stream labels: `service_name`, `host_name`, `deployment_environment` only; `task_id`, `round`, `step_id`, `invocation_id`, `trace_id` are structured metadata | 14 d (`limits_config.retention_period`, compactor) |
 | `tempo` | `grafana/tempo:2.10.10` | `127.0.0.1:3200` | Traces: the control-plane's task/round/phase/step/dependency spans and `launcher-mock`'s server span for each `Launch` | 7 d (`compactor.compaction.block_retention`) |
-| `grafana` | `grafana/grafana:13.2.4` | `127.0.0.1:3030` | Prometheus, Loki and Tempo datasources provisioned; dashboards arrive in PR F. Anonymous viewer access; admin `admin` / `GRAFANA_ADMIN_PASSWORD` (default `changeme-local-only`) | — |
-| `alertmanager` | `prom/alertmanager:v0.34.1` | `127.0.0.1:9093` | Null receiver; alert rules arrive in PR F | — |
+| `grafana` | `grafana/grafana:13.2.4` | `127.0.0.1:3030` | Prometheus, Loki, Tempo and Postgres datasources provisioned (Postgres as the read-only `grafana_reader` role, migration `007`); dashboards D1–D6 in folder *Harness*, from `grafana/dashboards/*.json` (UI edits refused). Anonymous viewer access; admin `admin` / `GRAFANA_ADMIN_PASSWORD` (default `changeme-local-only`) | — |
+| `alertmanager` | `prom/alertmanager:v0.34.1` | `127.0.0.1:9093` | Receives the SLO alerts from `prometheus/rules/harness-slo.yml`; null receiver, nothing is routed to people | — |
 
 The audit trail's and `task_events`' retention are unchanged (ADR-5; the `task_events` retention job is PR G).
 
@@ -186,7 +189,10 @@ make task-logs TASK=<task_id>      # every Loki line for one task, time order (d
 curl -sG localhost:9090/api/v1/query --data-urlencode 'query=harness_tasks' | jq .   # a metric
 curl -s localhost:8080/tasks/<task_id>/events | jq -r '.events[].trace_id' | sort -u   # the task's trace IDs (one per segment)
 curl -s localhost:3200/api/traces/<trace_id> | jq '[.batches[].scopeSpans[].spans[].name]'   # one trace's spans
-# Grafana: http://localhost:3030 → Explore (Tempo: paste a trace ID; Loki: a trace_id field links to Tempo)
+# Grafana: http://localhost:3030 → Dashboards → Harness (D1–D6); one task: http://localhost:3030/d/harness-task?var-task_id=<task_id>
+# Grafana → Explore (Tempo: paste a trace ID; Loki: a trace_id field links to Tempo)
+curl -s localhost:9090/api/v1/alerts | jq '.data.alerts[] | {alert: .labels.alertname, state}'   # active alerts
+make lint-observability            # promtool: config check + alert rule unit tests
 ```
 
 Finding a task's logs, timeline and traces, and what to do when the pipeline is down: [`docs/runbooks/observability.md`](runbooks/observability.md).

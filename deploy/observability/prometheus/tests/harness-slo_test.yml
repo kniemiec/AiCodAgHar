@@ -1,0 +1,317 @@
+# promtool unit tests for rules/harness-slo.yml (platform-observability design
+# Testing Strategy; success criterion 4). Run with `make lint-observability`.
+#
+# Each alert is checked to fire on synthetic series and to stay quiet on a
+# near-miss. The last groups check AL-3: policy outcomes never page.
+
+rule_files:
+  - ../rules/harness-slo.yml
+
+evaluation_interval: 1m
+
+tests:
+  # ---- SLO-1 ---------------------------------------------------------------
+  - name: SLO-1 stuck task pages; zero stays quiet
+    interval: 1m
+    input_series:
+      - series: 'harness_tasks_stuck{service_name="control-plane"}'
+        values: '0 0 0 1 1'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: HarnessTaskStuck
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: HarnessTaskStuck
+        exp_alerts:
+          - exp_labels: {severity: page, slo: "1", service_name: control-plane}
+            exp_annotations:
+              summary: "1 running task(s) made no recorded progress for STUCK_TASK_INTERVAL"
+              description: "A running task has written no task_events row (not even a step heartbeat) for longer than STUCK_TASK_INTERVAL (default 30m)."
+              runbook_url: docs/runbooks/observability.md#harnesstaskstuck
+
+  # ---- SLO-2 ---------------------------------------------------------------
+  - name: SLO-2 failure rate above 10% with volume pages
+    interval: 1m
+    input_series:
+      # 60 tasks/h accepted, 12 failures/h = 20%.
+      - series: 'harness_tasks_accepted_total{target_repo="a/b"}'
+        values: '0+1x120'
+      - series: 'harness_task_failures_total{error_class="dependency",retryable="true",dependency="pdp"}'
+        values: '0+0.2x120'
+    alert_rule_test:
+      - eval_time: 90m
+        alertname: HarnessTaskFailureRateHigh
+        exp_alerts:
+          - exp_labels: {severity: page, slo: "2"}
+            exp_annotations:
+              summary: "Task failure rate over 1h is 20% (threshold 10%)"
+              description: "Entries into status=failed exceed 10% of tasks accepted in the last hour (at least 5 accepted)."
+              runbook_url: docs/runbooks/observability.md#harnesstaskfailureratehigh
+
+  - name: SLO-2 failure rate below 10% stays quiet
+    interval: 1m
+    input_series:
+      # 60 tasks/h, 3 failures/h = 5%.
+      - series: 'harness_tasks_accepted_total{target_repo="a/b"}'
+        values: '0+1x120'
+      - series: 'harness_task_failures_total{error_class="agent",retryable="false",dependency=""}'
+        values: '0+0.05x120'
+    alert_rule_test:
+      - eval_time: 90m
+        alertname: HarnessTaskFailureRateHigh
+        exp_alerts: []
+
+  - name: SLO-2 minimum-volume guard holds a lone failure back; D-1 notifies instead
+    interval: 1m
+    input_series:
+      # 2 tasks accepted in the hour, 1 of them failed (50%, below volume).
+      - series: 'harness_tasks_accepted_total{target_repo="a/b"}'
+        values: '0x10 1x10 2x100'
+      - series: 'harness_task_failures_total{error_class="platform",retryable="false",dependency=""}'
+        values: '0x20 1x100'
+      - series: 'harness_tasks{status="failed"}'
+        values: '0x20 1x100'
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: HarnessTaskFailureRateHigh
+        exp_alerts: []
+      - eval_time: 50m
+        alertname: HarnessFailedTaskUnattended
+        exp_alerts: []
+      - eval_time: 90m
+        alertname: HarnessFailedTaskUnattended
+        exp_alerts:
+          - exp_labels: {severity: notify, slo: D-1, status: failed}
+            exp_annotations:
+              summary: "1 task(s) in status=failed for over an hour"
+              description: "A task has stayed failed for an hour without an operator retry."
+              runbook_url: docs/runbooks/observability.md#harnessfailedtaskunattended
+
+  # ---- SLO-3 ---------------------------------------------------------------
+  - name: SLO-3 launcher queue wait p95 above 10m warns; short waits stay quiet
+    interval: 1m
+    input_series:
+      # From 0 to 30m every launch waits 1-2s; after 30m every launch waits
+      # 20-30 minutes.
+      - series: 'launcher_queue_wait_seconds_bucket{step_type="agent",le="2"}'
+        values: '0+1x30 30x40'
+      - series: 'launcher_queue_wait_seconds_bucket{step_type="agent",le="600"}'
+        values: '0+1x30 30x40'
+      - series: 'launcher_queue_wait_seconds_bucket{step_type="agent",le="1800"}'
+        values: '0+1x30 31+1x40'
+      - series: 'launcher_queue_wait_seconds_bucket{step_type="agent",le="+Inf"}'
+        values: '0+1x30 31+1x40'
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: HarnessLauncherQueueWaitHigh
+        exp_alerts: []
+      - eval_time: 60m
+        alertname: HarnessLauncherQueueWaitHigh
+        exp_alerts:
+          - exp_labels: {severity: warn, slo: "3"}
+            exp_annotations:
+              summary: "Launcher queue wait p95 over 15m is 28m 59s (threshold 10m)"
+              description: "Launch requests wait too long for the single VM slot."
+              runbook_url: docs/runbooks/observability.md#harnesslauncherqueuewaithigh
+
+  # ---- SLO-4 ---------------------------------------------------------------
+  - name: SLO-4 fail-closed dependency down pages after 30s; other dependencies do not
+    interval: 15s
+    input_series:
+      - series: 'harness_dependency_up{dependency="pdp"}'
+        values: '1 1 1 1 0x20'
+      - series: 'harness_dependency_up{dependency="secrets_issuer"}'
+        values: '1x24'
+      - series: 'harness_dependency_up{dependency="git_host"}'
+        values: '0x24'
+    alert_rule_test:
+      # Rules evaluate once a minute: down at 1m is pending, firing at 2m.
+      - eval_time: 1m
+        alertname: HarnessFailClosedDependencyDown
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: HarnessFailClosedDependencyDown
+        exp_alerts:
+          - exp_labels: {severity: page, slo: "4", dependency: pdp}
+            exp_annotations:
+              summary: "Fail-closed dependency pdp is unreachable"
+              description: "The control-plane's prober cannot reach pdp; tasks fail closed (dependency class, retryable) until it is back."
+              runbook_url: docs/runbooks/observability.md#harnessfailcloseddependencydown
+
+  - name: SLO-4 dependency error rate above 5% for 10m warns, per dependency
+    interval: 1m
+    input_series:
+      # git_host: 10 calls/min, 1 error/min = 10%. postgres: 100 calls/min,
+      # 1 error/min = 1%.
+      # Errors start at 15m.
+      - series: 'harness_dependency_requests_total{dependency="git_host",method="CreateOrUpdatePR",outcome="ok"}'
+        values: '0+9x45'
+      - series: 'harness_dependency_requests_total{dependency="git_host",method="CreateOrUpdatePR",outcome="error"}'
+        values: '0x15 1+1x30'
+      - series: 'harness_dependency_requests_total{dependency="postgres",method="AppendEvents",outcome="ok"}'
+        values: '0+99x45'
+      - series: 'harness_dependency_requests_total{dependency="postgres",method="AppendEvents",outcome="error"}'
+        values: '0x15 1+1x30'
+    alert_rule_test:
+      # 10% since 15m, but not yet for 10 minutes.
+      - eval_time: 22m
+        alertname: HarnessDependencyErrorRateHigh
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: HarnessDependencyErrorRateHigh
+        exp_alerts:
+          - exp_labels: {severity: warn, slo: "4", dependency: git_host}
+            exp_annotations:
+              summary: "git_host error rate is 10% (threshold 5%)"
+              description: "More than 5% of the control-plane's calls to git_host returned an error for 10 minutes."
+              runbook_url: docs/runbooks/observability.md#harnessdependencyerrorratehigh
+
+  # ---- SLO-5 ---------------------------------------------------------------
+  - name: SLO-5 approval older than 24h notifies
+    interval: 1h
+    input_series:
+      - series: 'harness_approvals_oldest_wait_seconds'
+        values: '0 3600 82800 90000'
+    alert_rule_test:
+      - eval_time: 2h
+        alertname: HarnessApprovalWaitingTooLong
+        exp_alerts: []
+      - eval_time: 3h
+        alertname: HarnessApprovalWaitingTooLong
+        exp_alerts:
+          - exp_labels: {severity: notify, slo: "5"}
+            exp_annotations:
+              summary: "Oldest pending approval has waited 1d 1h 0m 0s (threshold 24h)"
+              description: "A task has been in waiting_approval for more than 24 hours."
+              runbook_url: docs/runbooks/observability.md#harnessapprovalwaitingtoolong
+
+  # ---- SLO-8 ---------------------------------------------------------------
+  - name: SLO-8 launches above allowed steps page; equal counts stay quiet
+    interval: 1m
+    input_series:
+      # Up to 60m launches equal allowed steps (1/min each); then the launcher
+      # runs 2/min while allows stay at 1/min.
+      - series: 'harness_pdp_allowed_steps_total'
+        values: '0+1x120'
+      - series: 'launcher_invocations_total{outcome="completed",step_type="agent"}'
+        values: '0+1x60 62+2x60'
+    alert_rule_test:
+      - eval_time: 59m
+        alertname: HarnessLaunchesExceedPolicyAllows
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: HarnessLaunchesExceedPolicyAllows
+        exp_alerts:
+          - exp_labels: {severity: page, slo: "8"}
+            exp_annotations:
+              summary: "20 more launches than PDP-allowed steps in the last hour"
+              description: "The launcher ran more invocations than the control-plane's PDP allow decisions resolved: a launch may have bypassed the policy gate."
+              runbook_url: docs/runbooks/observability.md#harnesslaunchesexceedpolicyallows
+
+  # ---- SLO-9 ---------------------------------------------------------------
+  - name: SLO-9 pipeline component down and control-plane metrics absent warn
+    interval: 1m
+    input_series:
+      - series: 'up{job="loki",instance="loki:3100"}'
+        values: '1 1 0x15'
+      - series: 'up{job="tempo",instance="tempo:3200"}'
+        values: '1x16'
+      - series: 'harness_build_info{service_name="control-plane",component="control-plane",version="dev"}'
+        values: '1x3'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: ObservabilityComponentDown
+        exp_alerts: []
+      - eval_time: 13m
+        alertname: ObservabilityComponentDown
+        exp_alerts:
+          - exp_labels: {severity: warn, slo: "9", job: loki, instance: "loki:3100"}
+            exp_annotations:
+              summary: "loki is down"
+              description: "Prometheus has not scraped loki for 10 minutes; its signal is being lost."
+              runbook_url: docs/runbooks/observability.md#observabilitycomponentdown
+      - eval_time: 8m
+        alertname: ObservabilityControlPlaneMetricsAbsent
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: ObservabilityControlPlaneMetricsAbsent
+        exp_alerts:
+          - exp_labels: {severity: warn, slo: "9", service_name: control-plane}
+            exp_annotations:
+              summary: "No control-plane metrics ingested for 10 minutes"
+              description: "harness_build_info from the control-plane has not reached Prometheus for 10 minutes."
+              runbook_url: docs/runbooks/observability.md#observabilitycontrolplanemetricsabsent
+
+  # ---- AL-3 / criterion 4 --------------------------------------------------
+  # A day of busy, healthy traffic where every task ends in a policy outcome:
+  # half hit the round cap, a quarter are PDP-denied, a quarter have their
+  # approval rejected. harness_task_failures_total never moves, so no page
+  # rule fires; SLO-6 (round cap) warns and nothing else does.
+  - name: AL-3 policy outcomes never page
+    interval: 10m
+    input_series:
+      - series: 'harness_tasks_accepted_total{target_repo="a/b"}'
+        values: '0+4x150'
+      - series: 'harness_policy_outcomes_total{outcome="round_cap"}'
+        values: '0+2x150'
+      - series: 'harness_policy_outcomes_total{outcome="policy_denied"}'
+        values: '0+1x150'
+      - series: 'harness_policy_outcomes_total{outcome="approval_rejected"}'
+        values: '0+1x150'
+      - series: 'harness_pdp_decisions_total{outcome="deny"}'
+        values: '0+1x150'
+      - series: 'harness_approvals_total{outcome="rejected"}'
+        values: '0+1x150'
+      - series: 'harness_tasks_finished_total{outcome="escalated",target_repo="a/b"}'
+        values: '0+4x150'
+      - series: 'harness_task_failures_total{error_class="platform",retryable="false",dependency=""}'
+        values: '0x150'
+      - series: 'harness_tasks{status="stop_escalate"}'
+        values: '0+4x150'
+      - series: 'harness_tasks{status="failed"}'
+        values: '0x150'
+      - series: 'harness_tasks_stuck'
+        values: '0x150'
+      - series: 'harness_dependency_up{dependency="pdp"}'
+        values: '1x150'
+      - series: 'harness_dependency_up{dependency="secrets_issuer"}'
+        values: '1x150'
+      - series: 'harness_pdp_allowed_steps_total'
+        values: '0+6x150'
+      - series: 'launcher_invocations_total{outcome="completed",step_type="agent"}'
+        values: '0+6x150'
+    alert_rule_test:
+      - {eval_time: 25h, alertname: HarnessTaskStuck, exp_alerts: []}
+      - {eval_time: 25h, alertname: HarnessTaskFailureRateHigh, exp_alerts: []}
+      - {eval_time: 25h, alertname: HarnessFailClosedDependencyDown, exp_alerts: []}
+      - {eval_time: 25h, alertname: HarnessLaunchesExceedPolicyAllows, exp_alerts: []}
+      - {eval_time: 25h, alertname: HarnessFailedTaskUnattended, exp_alerts: []}
+      - eval_time: 25h
+        alertname: HarnessRoundCapRateHigh
+        exp_alerts:
+          - exp_labels: {severity: warn, slo: "6"}
+            exp_annotations:
+              summary: "Round-cap hit rate over 24h is 50% (threshold 20%)"
+              description: "More than 20% of tasks accepted in the last 24h stopped at the round cap with blocking findings left."
+              runbook_url: docs/runbooks/observability.md#harnessroundcapratehigh
+
+  - name: SLO-6 round-cap rate below 20% stays quiet
+    interval: 1h
+    input_series:
+      # 10% of 240 tasks hit the round cap.
+      - series: 'harness_tasks_accepted_total{target_repo="a/b"}'
+        values: '0+10x30'
+      - series: 'harness_policy_outcomes_total{outcome="round_cap"}'
+        values: '0+1x30'
+    alert_rule_test:
+      - {eval_time: 25h, alertname: HarnessRoundCapRateHigh, exp_alerts: []}
+
+  - name: SLO-6 minimum-volume guard
+    interval: 1h
+    input_series:
+      - series: 'harness_tasks_accepted_total{target_repo="a/b"}'
+        values: '0x5 2x30'
+      - series: 'harness_policy_outcomes_total{outcome="round_cap"}'
+        values: '0x5 2x30'
+    alert_rule_test:
+      - {eval_time: 20h, alertname: HarnessRoundCapRateHigh, exp_alerts: []}

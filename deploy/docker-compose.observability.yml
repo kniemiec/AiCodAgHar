@@ -8,7 +8,8 @@
 #
 # Every port is published on host loopback only: none of these UIs/APIs has
 # authentication yet (design §11 PR G / Q10). No service here receives a
-# database DSN (SEC-5).
+# database DSN (SEC-5); Grafana gets only the read-only grafana_reader
+# password (migration 007) for the D3 dashboard.
 #
 # Image tags are pinned exactly (design §17); docs/local-development.md §7
 # lists them. Never use `latest`.
@@ -98,12 +99,16 @@ services:
       - prometheus
       - loki
       - tempo
+      - postgres
     environment:
       GF_SECURITY_ADMIN_USER: admin
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-changeme-local-only}
       # Local only: read-only browsing without logging in.
       GF_AUTH_ANONYMOUS_ENABLED: "true"
       GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      # Read-only grafana_reader role (migration 007) for the Postgres
+      # datasource; must match what `make migrate` set.
+      GRAFANA_READER_DB_PASSWORD: ${GRAFANA_READER_DB_PASSWORD:-grafana_reader}
       GF_ANALYTICS_REPORTING_ENABLED: "false"
       GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
       GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"

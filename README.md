@@ -105,7 +105,7 @@ Then:
 
 - Orchestrator API: `http://localhost:8080`
 - Forgejo: `http://localhost:3000` — login `forgejo-admin` / `changeme-local-only`
-- Grafana: `http://localhost:3030`, Prometheus `:9090`, Loki `:3100`, Tempo `:3200` (host loopback only). `make task-logs TASK=<task_id>` prints one task's log lines from Loki; see the [observability runbook](docs/runbooks/observability.md)
+- Grafana: `http://localhost:3030`, Prometheus `:9090`, Loki `:3100`, Tempo `:3200` (host loopback only). Dashboards D1–D6 are in Grafana's *Harness* folder (D3 drills into one `task_id`). `make task-logs TASK=<task_id>` prints one task's log lines from Loki. See the [observability runbook](docs/runbooks/observability.md), which also covers every alert
 
 Submit a task and poll it:
 
@@ -129,6 +129,7 @@ The real `container-launcher` needs Linux with `/dev/kvm`, root, and Firecracker
 |---|---|
 | `make test-integration` | Local stack up, `deploy/.env`, mTLS certs |
 | `make test-e2e` | Full local stack, seeded |
+| `make lint-observability` | Docker only: `promtool` checks the Prometheus config and runs the alert rules' unit tests |
 | `make test-launcher-kvm` | Linux + `/dev/kvm` + root + real jailer/firecracker (the make target only prechecks `/dev/kvm` access; without root the test fails later at egress setup) |
 
 ## Configuring a target repo
